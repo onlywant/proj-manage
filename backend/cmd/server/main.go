@@ -8,7 +8,7 @@ import (
 )
 
 func main() {
-	addr := env("ADDR", ":8080")
+	addr := env("ADDR", ":8081")
 	dbPath := env("DB_PATH", "data/app.db")
 	frontendDir := env("FRONTEND_DIR", "../frontend/dist")
 	srv, err := app.New(dbPath, frontendDir)
