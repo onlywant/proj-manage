@@ -1,0 +1,699 @@
+package app
+
+import (
+	"database/sql"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func recordID(r *http.Request) (int64, error) { return strconv.ParseInt(r.PathValue("id"), 10, 64) }
+func nowRFC() string                          { return time.Now().UTC().Format(time.RFC3339Nano) }
+func validMilestone(x *Milestone) error {
+	x.ProjectName = strings.TrimSpace(x.ProjectName)
+	x.Name = strings.TrimSpace(x.Name)
+	if x.ProjectName == "" || x.Name == "" || !validDate(x.PlannedDate, true) {
+		return fmt.Errorf("项目名称、里程碑名称和有效计划日期不能为空")
+	}
+	allowed := map[string]bool{"未开始": true, "进行中": true, "已完成": true, "已延期": true, "已取消": true}
+	if !allowed[x.Status] {
+		return fmt.Errorf("里程碑状态无效")
+	}
+	if x.ActualCompletionDate != "" && !validDate(x.ActualCompletionDate, false) {
+		return fmt.Errorf("实际完成日期格式必须为 YYYY-MM-DD")
+	}
+	if x.WeightBasisPoints != nil && (*x.WeightBasisPoints < 0 || *x.WeightBasisPoints > 10000) {
+		return fmt.Errorf("权重必须在 0 到 10000 基点之间")
+	}
+	return nil
+}
+func scanMilestone(row scanner) (Milestone, error) {
+	var x Milestone
+	err := row.Scan(&x.ID, &x.ProjectName, &x.Name, &x.PlannedDate, &x.ActualCompletionDate, &x.Status, &x.SortOrder, &x.WeightBasisPoints, &x.Description, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
+	return x, err
+}
+
+const milestoneCols = `id,project_name,name,planned_date,actual_completion_date,status,sort_order,weight_basis_points,description,created_by,created_at,updated_by,updated_at,version`
+
+func (s *Server) fetchMilestones(name string) ([]Milestone, error) {
+	rows, err := s.db.Query("SELECT "+milestoneCols+" FROM project_milestones WHERE project_name=? ORDER BY planned_date,sort_order,id", name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Milestone{}
+	for rows.Next() {
+		x, e := scanMilestone(rows)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+func (s *Server) milestoneByID(id int64) (Milestone, error) {
+	return scanMilestone(s.db.QueryRow("SELECT "+milestoneCols+" FROM project_milestones WHERE id=?", id))
+}
+func (s *Server) listMilestones(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.require(w, r); !ok {
+		return
+	}
+	xs, err := s.fetchMilestones(r.URL.Query().Get("projectName"))
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	jsonOut(w, 200, xs)
+}
+func (s *Server) getMilestone(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.require(w, r); !ok {
+		return
+	}
+	id, e := recordID(r)
+	if e != nil {
+		badRequest(w, "记录 ID 无效")
+		return
+	}
+	x, e := s.milestoneByID(id)
+	writeRecord(w, x, e)
+}
+func (s *Server) createMilestone(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.require(w, r, "admin", "user")
+	if !ok {
+		return
+	}
+	var x Milestone
+	if decode(r, &x) != nil {
+		badRequest(w, "请求格式错误")
+		return
+	}
+	if e := validMilestone(&x); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	now := nowRFC()
+	x.CreatedBy = u.Name
+	x.CreatedAt = now
+	x.UpdatedBy = u.Name
+	x.UpdatedAt = now
+	x.Version = 1
+	res, e := s.db.Exec(`INSERT INTO project_milestones(project_name,name,planned_date,actual_completion_date,status,sort_order,weight_basis_points,description,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.Name, x.PlannedDate, x.ActualCompletionDate, x.Status, x.SortOrder, x.WeightBasisPoints, x.Description, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
+	if e != nil {
+		writeConstraint(w, e)
+		return
+	}
+	x.ID, _ = res.LastInsertId()
+	s.audit(x.ProjectName, "milestone", strconv.FormatInt(x.ID, 10), "create", u.Name, nil, x)
+	jsonOut(w, 201, x)
+}
+func (s *Server) updateMilestone(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.require(w, r, "admin", "user")
+	if !ok {
+		return
+	}
+	id, e := recordID(r)
+	if e != nil {
+		badRequest(w, "记录 ID 无效")
+		return
+	}
+	old, e := s.milestoneByID(id)
+	if e == sql.ErrNoRows {
+		notFound(w, "里程碑不存在")
+		return
+	}
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	var x Milestone
+	if decode(r, &x) != nil {
+		badRequest(w, "请求格式错误")
+		return
+	}
+	x.ID = id
+	if e = validMilestone(&x); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	x.UpdatedAt = nowRFC()
+	x.UpdatedBy = u.Name
+	res, e := s.db.Exec(`UPDATE project_milestones SET project_name=?,name=?,planned_date=?,actual_completion_date=?,status=?,sort_order=?,weight_basis_points=?,description=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.Name, x.PlannedDate, x.ActualCompletionDate, x.Status, x.SortOrder, x.WeightBasisPoints, x.Description, x.UpdatedBy, x.UpdatedAt, id, x.Version)
+	if e != nil {
+		writeConstraint(w, e)
+		return
+	}
+	if !changed(res) {
+		conflict(w, "记录已被其他用户修改，请刷新后重试")
+		return
+	}
+	x.CreatedBy = old.CreatedBy
+	x.CreatedAt = old.CreatedAt
+	x.Version++
+	s.audit(x.ProjectName, "milestone", strconv.FormatInt(id, 10), "update", u.Name, old, x)
+	jsonOut(w, 200, x)
+}
+func (s *Server) deleteMilestone(w http.ResponseWriter, r *http.Request) {
+	s.deleteRecord(w, r, "milestone", "project_milestones")
+}
+
+func (s *Server) metricCategory(code string) (string, error) {
+	var c string
+	err := s.db.QueryRow("SELECT category FROM metric_definitions WHERE code=? AND enabled=1", code).Scan(&c)
+	return c, err
+}
+func (s *Server) validMetric(code, category string, value int64) error {
+	if value < 0 {
+		return fmt.Errorf("数值不能为负数")
+	}
+	kind, e := s.metricCategory(code)
+	if e != nil {
+		return fmt.Errorf("指标编码无效")
+	}
+	if kind == "funding" && category != "" {
+		return fmt.Errorf("经费指标不能设置成果类别")
+	}
+	if kind == "outcome" && strings.TrimSpace(category) == "" {
+		return fmt.Errorf("成果指标必须设置成果类别")
+	}
+	return nil
+}
+func (s *Server) validRequirement(x *Requirement) error {
+	x.ProjectName = strings.TrimSpace(x.ProjectName)
+	if x.ProjectName == "" {
+		return fmt.Errorf("项目名称不能为空")
+	}
+	if x.MilestoneID != nil {
+		var project, plannedDate string
+		if e := s.db.QueryRow("SELECT project_name,planned_date FROM project_milestones WHERE id=?", *x.MilestoneID).Scan(&project, &plannedDate); e != nil || project != x.ProjectName {
+			return fmt.Errorf("关联里程碑不属于该项目")
+		}
+		if x.TargetDate == "" {
+			x.TargetDate = plannedDate
+		}
+	}
+	if !validDate(x.TargetDate, true) {
+		return fmt.Errorf("项目名称和有效目标日期不能为空")
+	}
+	if e := s.validMetric(x.MetricCode, x.OutcomeCategory, x.TargetValue); e != nil {
+		return e
+	}
+	if x.TargetMode != "cumulative" && x.TargetMode != "period" {
+		return fmt.Errorf("目标模式无效")
+	}
+	if x.Comparison != "gte" && x.Comparison != "lte" && x.Comparison != "eq" {
+		return fmt.Errorf("比较方式无效")
+	}
+	expected := "LATEST_CUMULATIVE_TARGET"
+	if x.TargetMode == "period" {
+		expected = "SUM_PERIOD_TARGETS"
+	}
+	if x.CalculationStrategy == "" {
+		x.CalculationStrategy = expected
+	}
+	if x.CalculationStrategy != expected {
+		return fmt.Errorf("计算策略与目标模式不匹配")
+	}
+	var existingMode, existingComparison string
+	err := s.db.QueryRow("SELECT target_mode,comparison FROM project_requirements WHERE project_name=? AND metric_code=? AND outcome_category=? AND id<>? LIMIT 1", x.ProjectName, x.MetricCode, x.OutcomeCategory, x.ID).Scan(&existingMode, &existingComparison)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("读取现有要求失败")
+	}
+	if err == nil && (existingMode != x.TargetMode || existingComparison != x.Comparison) {
+		return fmt.Errorf("同一项目、指标和成果类别的目标模式与比较方式必须一致")
+	}
+	return nil
+}
+
+const requirementCols = `id,project_name,milestone_id,target_date,metric_code,outcome_category,target_value,target_mode,comparison,calculation_strategy,description,created_by,created_at,updated_by,updated_at,version`
+
+func scanRequirement(row scanner) (Requirement, error) {
+	var x Requirement
+	err := row.Scan(&x.ID, &x.ProjectName, &x.MilestoneID, &x.TargetDate, &x.MetricCode, &x.OutcomeCategory, &x.TargetValue, &x.TargetMode, &x.Comparison, &x.CalculationStrategy, &x.Description, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
+	return x, err
+}
+func (s *Server) fetchRequirements(name string) ([]Requirement, error) {
+	rows, e := s.db.Query("SELECT "+requirementCols+" FROM project_requirements WHERE project_name=? ORDER BY target_date,id", name)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []Requirement{}
+	for rows.Next() {
+		x, e := scanRequirement(rows)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+func (s *Server) requirementByID(id int64) (Requirement, error) {
+	return scanRequirement(s.db.QueryRow("SELECT "+requirementCols+" FROM project_requirements WHERE id=?", id))
+}
+func (s *Server) listRequirements(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.require(w, r); !ok {
+		return
+	}
+	xs, e := s.fetchRequirements(r.URL.Query().Get("projectName"))
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	jsonOut(w, 200, xs)
+}
+func (s *Server) getRequirement(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.require(w, r); !ok {
+		return
+	}
+	id, e := recordID(r)
+	if e != nil {
+		badRequest(w, "记录 ID 无效")
+		return
+	}
+	x, e := s.requirementByID(id)
+	writeRecord(w, x, e)
+}
+func (s *Server) createRequirement(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.require(w, r, "admin", "user")
+	if !ok {
+		return
+	}
+	var x Requirement
+	if decode(r, &x) != nil {
+		badRequest(w, "请求格式错误")
+		return
+	}
+	if e := s.validRequirement(&x); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	now := nowRFC()
+	x.CreatedBy = u.Name
+	x.CreatedAt = now
+	x.UpdatedBy = u.Name
+	x.UpdatedAt = now
+	x.Version = 1
+	res, e := s.db.Exec(`INSERT INTO project_requirements(project_name,milestone_id,target_date,metric_code,outcome_category,target_value,target_mode,comparison,calculation_strategy,description,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.MilestoneID, x.TargetDate, x.MetricCode, x.OutcomeCategory, x.TargetValue, x.TargetMode, x.Comparison, x.CalculationStrategy, x.Description, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
+	if e != nil {
+		writeConstraint(w, e)
+		return
+	}
+	x.ID, _ = res.LastInsertId()
+	s.audit(x.ProjectName, "requirement", strconv.FormatInt(x.ID, 10), "create", u.Name, nil, x)
+	jsonOut(w, 201, x)
+}
+func (s *Server) updateRequirement(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.require(w, r, "admin", "user")
+	if !ok {
+		return
+	}
+	id, e := recordID(r)
+	if e != nil {
+		badRequest(w, "记录 ID 无效")
+		return
+	}
+	old, e := s.requirementByID(id)
+	if e == sql.ErrNoRows {
+		notFound(w, "要求不存在")
+		return
+	}
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	var x Requirement
+	if decode(r, &x) != nil {
+		badRequest(w, "请求格式错误")
+		return
+	}
+	x.ID = id
+	if e = s.validRequirement(&x); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	x.UpdatedAt = nowRFC()
+	x.UpdatedBy = u.Name
+	res, e := s.db.Exec(`UPDATE project_requirements SET project_name=?,milestone_id=?,target_date=?,metric_code=?,outcome_category=?,target_value=?,target_mode=?,comparison=?,calculation_strategy=?,description=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.MilestoneID, x.TargetDate, x.MetricCode, x.OutcomeCategory, x.TargetValue, x.TargetMode, x.Comparison, x.CalculationStrategy, x.Description, x.UpdatedBy, x.UpdatedAt, id, x.Version)
+	if e != nil {
+		writeConstraint(w, e)
+		return
+	}
+	if !changed(res) {
+		conflict(w, "记录已被其他用户修改，请刷新后重试")
+		return
+	}
+	x.CreatedBy = old.CreatedBy
+	x.CreatedAt = old.CreatedAt
+	x.Version++
+	s.audit(x.ProjectName, "requirement", strconv.FormatInt(id, 10), "update", u.Name, old, x)
+	jsonOut(w, 200, x)
+}
+func (s *Server) deleteRequirement(w http.ResponseWriter, r *http.Request) {
+	s.deleteRecord(w, r, "requirement", "project_requirements")
+}
+
+func (s *Server) validActual(x *Actual) error {
+	x.ProjectName = strings.TrimSpace(x.ProjectName)
+	if x.ProjectName == "" || !validDate(x.OccurredDate, true) {
+		return fmt.Errorf("项目名称和有效发生日期不能为空")
+	}
+	return s.validMetric(x.MetricCode, x.OutcomeCategory, x.Value)
+}
+
+const actualCols = `id,project_name,occurred_date,metric_code,outcome_category,value,description,source,reference,created_by,created_at,updated_by,updated_at,version`
+
+func scanActual(row scanner) (Actual, error) {
+	var x Actual
+	e := row.Scan(&x.ID, &x.ProjectName, &x.OccurredDate, &x.MetricCode, &x.OutcomeCategory, &x.Value, &x.Description, &x.Source, &x.Reference, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
+	return x, e
+}
+func (s *Server) fetchActuals(name string) ([]Actual, error) {
+	rows, e := s.db.Query("SELECT "+actualCols+" FROM project_actuals WHERE project_name=? ORDER BY occurred_date,id", name)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []Actual{}
+	for rows.Next() {
+		x, e := scanActual(rows)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+func (s *Server) actualByID(id int64) (Actual, error) {
+	return scanActual(s.db.QueryRow("SELECT "+actualCols+" FROM project_actuals WHERE id=?", id))
+}
+func (s *Server) listActuals(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.require(w, r); !ok {
+		return
+	}
+	xs, e := s.fetchActuals(r.URL.Query().Get("projectName"))
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	jsonOut(w, 200, xs)
+}
+func (s *Server) getActual(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.require(w, r); !ok {
+		return
+	}
+	id, e := recordID(r)
+	if e != nil {
+		badRequest(w, "记录 ID 无效")
+		return
+	}
+	x, e := s.actualByID(id)
+	writeRecord(w, x, e)
+}
+func (s *Server) createActual(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.require(w, r, "admin", "user")
+	if !ok {
+		return
+	}
+	var x Actual
+	if decode(r, &x) != nil {
+		badRequest(w, "请求格式错误")
+		return
+	}
+	if e := s.validActual(&x); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	now := nowRFC()
+	x.CreatedBy = u.Name
+	x.CreatedAt = now
+	x.UpdatedBy = u.Name
+	x.UpdatedAt = now
+	x.Version = 1
+	res, e := s.db.Exec(`INSERT INTO project_actuals(project_name,occurred_date,metric_code,outcome_category,value,description,source,reference,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.OccurredDate, x.MetricCode, x.OutcomeCategory, x.Value, x.Description, x.Source, x.Reference, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
+	if e != nil {
+		writeConstraint(w, e)
+		return
+	}
+	x.ID, _ = res.LastInsertId()
+	s.audit(x.ProjectName, "actual", strconv.FormatInt(x.ID, 10), "create", u.Name, nil, x)
+	jsonOut(w, 201, x)
+}
+func (s *Server) updateActual(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.require(w, r, "admin", "user")
+	if !ok {
+		return
+	}
+	id, e := recordID(r)
+	if e != nil {
+		badRequest(w, "记录 ID 无效")
+		return
+	}
+	old, e := s.actualByID(id)
+	if e == sql.ErrNoRows {
+		notFound(w, "实际记录不存在")
+		return
+	}
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	var x Actual
+	if decode(r, &x) != nil {
+		badRequest(w, "请求格式错误")
+		return
+	}
+	x.ID = id
+	if e = s.validActual(&x); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	x.UpdatedAt = nowRFC()
+	x.UpdatedBy = u.Name
+	res, e := s.db.Exec(`UPDATE project_actuals SET project_name=?,occurred_date=?,metric_code=?,outcome_category=?,value=?,description=?,source=?,reference=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.OccurredDate, x.MetricCode, x.OutcomeCategory, x.Value, x.Description, x.Source, x.Reference, x.UpdatedBy, x.UpdatedAt, id, x.Version)
+	if e != nil {
+		writeConstraint(w, e)
+		return
+	}
+	if !changed(res) {
+		conflict(w, "记录已被其他用户修改，请刷新后重试")
+		return
+	}
+	x.CreatedBy = old.CreatedBy
+	x.CreatedAt = old.CreatedAt
+	x.Version++
+	s.audit(x.ProjectName, "actual", strconv.FormatInt(id, 10), "update", u.Name, old, x)
+	jsonOut(w, 200, x)
+}
+func (s *Server) deleteActual(w http.ResponseWriter, r *http.Request) {
+	s.deleteRecord(w, r, "actual", "project_actuals")
+}
+
+func validStatus(x *StatusRecord) error {
+	x.ProjectName = strings.TrimSpace(x.ProjectName)
+	if x.ProjectName == "" {
+		return fmt.Errorf("项目名称不能为空")
+	}
+	if x.RecordedAt == "" {
+		x.RecordedAt = nowRFC()
+	}
+	recordedAt, e := time.Parse(time.RFC3339Nano, x.RecordedAt)
+	if e != nil {
+		return fmt.Errorf("记录时间必须为 RFC3339 格式")
+	}
+	x.RecordedAt = recordedAt.UTC().Format(time.RFC3339Nano)
+	if !map[string]bool{"无风险": true, "低": true, "中": true, "高": true}[x.RiskLevel] {
+		return fmt.Errorf("风险等级无效")
+	}
+	return nil
+}
+
+const statusCols = `id,project_name,recorded_at,stage,risk_level,needs_attention,current_situation,risk_description,action_taken,action_result,next_plan,created_by,created_at,updated_by,updated_at,version`
+
+func scanStatus(row scanner) (StatusRecord, error) {
+	var x StatusRecord
+	e := row.Scan(&x.ID, &x.ProjectName, &x.RecordedAt, &x.Stage, &x.RiskLevel, &x.NeedsAttention, &x.CurrentSituation, &x.RiskDescription, &x.ActionTaken, &x.ActionResult, &x.NextPlan, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
+	return x, e
+}
+func (s *Server) fetchStatuses(name string) ([]StatusRecord, error) {
+	rows, e := s.db.Query("SELECT "+statusCols+" FROM project_status_records WHERE project_name=? ORDER BY recorded_at DESC,id DESC", name)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []StatusRecord{}
+	for rows.Next() {
+		x, e := scanStatus(rows)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+func (s *Server) statusByID(id int64) (StatusRecord, error) {
+	return scanStatus(s.db.QueryRow("SELECT "+statusCols+" FROM project_status_records WHERE id=?", id))
+}
+func (s *Server) listStatuses(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.require(w, r); !ok {
+		return
+	}
+	xs, e := s.fetchStatuses(r.URL.Query().Get("projectName"))
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	jsonOut(w, 200, xs)
+}
+func (s *Server) getStatus(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.require(w, r); !ok {
+		return
+	}
+	id, e := recordID(r)
+	if e != nil {
+		badRequest(w, "记录 ID 无效")
+		return
+	}
+	x, e := s.statusByID(id)
+	writeRecord(w, x, e)
+}
+func (s *Server) createStatus(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.require(w, r, "admin", "user")
+	if !ok {
+		return
+	}
+	var x StatusRecord
+	if decode(r, &x) != nil {
+		badRequest(w, "请求格式错误")
+		return
+	}
+	if e := validStatus(&x); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	now := nowRFC()
+	x.CreatedBy = u.Name
+	x.CreatedAt = now
+	x.UpdatedBy = u.Name
+	x.UpdatedAt = now
+	x.Version = 1
+	res, e := s.db.Exec(`INSERT INTO project_status_records(project_name,recorded_at,stage,risk_level,needs_attention,current_situation,risk_description,action_taken,action_result,next_plan,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.RecordedAt, x.Stage, x.RiskLevel, x.NeedsAttention, x.CurrentSituation, x.RiskDescription, x.ActionTaken, x.ActionResult, x.NextPlan, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
+	if e != nil {
+		writeConstraint(w, e)
+		return
+	}
+	x.ID, _ = res.LastInsertId()
+	s.audit(x.ProjectName, "status", strconv.FormatInt(x.ID, 10), "create", u.Name, nil, x)
+	jsonOut(w, 201, x)
+}
+func (s *Server) updateStatus(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.require(w, r, "admin", "user")
+	if !ok {
+		return
+	}
+	id, e := recordID(r)
+	if e != nil {
+		badRequest(w, "记录 ID 无效")
+		return
+	}
+	old, e := s.statusByID(id)
+	if e == sql.ErrNoRows {
+		notFound(w, "状态记录不存在")
+		return
+	}
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	var x StatusRecord
+	if decode(r, &x) != nil {
+		badRequest(w, "请求格式错误")
+		return
+	}
+	x.ID = id
+	if e = validStatus(&x); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	x.UpdatedAt = nowRFC()
+	x.UpdatedBy = u.Name
+	res, e := s.db.Exec(`UPDATE project_status_records SET project_name=?,recorded_at=?,stage=?,risk_level=?,needs_attention=?,current_situation=?,risk_description=?,action_taken=?,action_result=?,next_plan=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.RecordedAt, x.Stage, x.RiskLevel, x.NeedsAttention, x.CurrentSituation, x.RiskDescription, x.ActionTaken, x.ActionResult, x.NextPlan, x.UpdatedBy, x.UpdatedAt, id, x.Version)
+	if e != nil {
+		writeConstraint(w, e)
+		return
+	}
+	if !changed(res) {
+		conflict(w, "记录已被其他用户修改，请刷新后重试")
+		return
+	}
+	x.CreatedBy = old.CreatedBy
+	x.CreatedAt = old.CreatedAt
+	x.Version++
+	s.audit(x.ProjectName, "status", strconv.FormatInt(id, 10), "update", u.Name, old, x)
+	jsonOut(w, 200, x)
+}
+func (s *Server) deleteStatus(w http.ResponseWriter, r *http.Request) {
+	s.deleteRecord(w, r, "status", "project_status_records")
+}
+
+func changed(r sql.Result) bool { n, e := r.RowsAffected(); return e == nil && n > 0 }
+func writeRecord(w http.ResponseWriter, v any, e error) {
+	if e == sql.ErrNoRows {
+		notFound(w, "记录不存在")
+		return
+	}
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	jsonOut(w, 200, v)
+}
+func writeConstraint(w http.ResponseWriter, e error) {
+	msg := e.Error()
+	if strings.Contains(msg, "FOREIGN KEY") {
+		badRequest(w, "关联的项目、里程碑或指标不存在")
+		return
+	}
+	if strings.Contains(msg, "CHECK constraint") {
+		badRequest(w, "字段值不符合约束")
+		return
+	}
+	if strings.Contains(msg, "UNIQUE") {
+		conflict(w, "记录已存在")
+		return
+	}
+	internal(w, e)
+}
+func (s *Server) deleteRecord(w http.ResponseWriter, r *http.Request, kind, table string) {
+	u, ok := s.require(w, r, "admin", "user")
+	if !ok {
+		return
+	}
+	id, e := recordID(r)
+	if e != nil {
+		badRequest(w, "记录 ID 无效")
+		return
+	}
+	var project string
+	e = s.db.QueryRow("SELECT project_name FROM "+table+" WHERE id=?", id).Scan(&project)
+	if e == sql.ErrNoRows {
+		notFound(w, "记录不存在")
+		return
+	}
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	res, e := s.db.Exec("DELETE FROM "+table+" WHERE id=?", id)
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	if !changed(res) {
+		notFound(w, "记录不存在")
+		return
+	}
+	s.audit(project, kind, strconv.FormatInt(id, 10), "delete", u.Name, nil, nil)
+	jsonOut(w, 200, map[string]string{"status": "deleted"})
+}
