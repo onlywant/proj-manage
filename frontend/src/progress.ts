@@ -25,15 +25,10 @@ export function milestoneState(item: Milestone, asOf: string, today: string): st
 export function milestoneSummary(items: Milestone[], asOf: string, today: string) {
   const active = items.filter(item => item.status !== '已取消')
   const completed = active.filter(item => milestoneState(item, asOf, today) === '已完成')
-  // Partial weight configuration must not silently give other milestones zero weight.
-  const weighted = active.length > 0 && active.every(item => item.weight != null && item.weight > 0)
-  const weight = (item: Milestone) => weighted ? item.weight! : 1
-  const total = active.reduce((sum, item) => sum + weight(item), 0)
   return {
     completed: completed.length,
     total: active.length,
-    weighted,
-    rate: total && asOf >= today ? completed.reduce((sum, item) => sum + weight(item), 0) / total : undefined,
+    rate: active.length && asOf >= today ? completed.length / active.length : undefined,
     due: active.filter(item => item.plannedDate <= asOf).length,
     delayed: asOf === today ? active.filter(item => milestoneState(item, asOf, today) === '已延期') : [],
   }

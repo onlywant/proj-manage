@@ -12,17 +12,21 @@ import (
 	"time"
 )
 
-const projectColumns = `project_name,project_no,region,source,type,specific_type,project_year,responsible_department,owner,lead_participating_units,total_funding_cents,contract_amount_cents,planned_start_date,planned_end_date,success_date,role,internal_support_department,external_support_department,supervising_unit,archived,created_by,created_at,updated_by,updated_at,version`
+const projectColumns = `project_name,project_no,region,source,type,specific_type,project_year,responsible_department,owner,lead_participating_units,total_funding,company_total_funding,planned_start_date,planned_end_date,success_date,role,internal_support_department,external_support_department,supervising_unit,archived,created_by,created_at,updated_by,updated_at,version,project_classification,wbs,application_date,acceptance_date,project_status,lead_unit,principal_investigator,topic_lead_unit,topic_leader,undertaking_company,technical_direction,introduction,research_content,management_agency,national_funding,self_funding,matching_funding,company_national_funding,company_self_funding,company_matching_funding,has_matching,health_status,health_reason`
 
 type scanner interface{ Scan(...any) error }
 
 func scanProject(row scanner) (Project, error) {
 	var p Project
-	err := row.Scan(&p.ProjectName, &p.ProjectNo, &p.Region, &p.Source, &p.Type, &p.SpecificType, &p.ProjectYear, &p.ResponsibleDepartment, &p.Owner, &p.LeadParticipatingUnits, &p.TotalFundingCents, &p.ContractAmountCents, &p.PlannedStartDate, &p.PlannedEndDate, &p.SuccessDate, &p.Role, &p.InternalSupportDepartment, &p.ExternalSupportDepartment, &p.SupervisingUnit, &p.Archived, &p.CreatedBy, &p.CreatedAt, &p.UpdatedBy, &p.UpdatedAt, &p.Version)
+	err := row.Scan(&p.ProjectName, &p.ProjectNo, &p.Region, &p.Source, &p.Type, &p.SpecificType, &p.ProjectYear, &p.ResponsibleDepartment, &p.Owner, &p.LeadParticipatingUnits, &p.TotalFunding, &p.CompanyTotalFunding, &p.PlannedStartDate, &p.PlannedEndDate, &p.SuccessDate, &p.Role, &p.InternalSupportDepartment, &p.ExternalSupportDepartment, &p.SupervisingUnit, &p.Archived, &p.CreatedBy, &p.CreatedAt, &p.UpdatedBy, &p.UpdatedAt, &p.Version, &p.ProjectClassification, &p.WBS, &p.ApplicationDate, &p.AcceptanceDate, &p.ProjectStatus, &p.LeadUnit, &p.PrincipalInvestigator, &p.TopicLeadUnit, &p.TopicLeader, &p.UndertakingCompany, &p.TechnicalDirection, &p.Introduction, &p.ResearchContent, &p.ManagementAgency, &p.NationalFunding, &p.SelfFunding, &p.MatchingFunding, &p.CompanyNationalFunding, &p.CompanySelfFunding, &p.CompanyMatchingFunding, &p.HasMatching, &p.HealthStatus, &p.HealthReason)
 	return p, err
 }
-func (s *Server) getProject(name string) (Project, error) {
-	return scanProject(s.db.QueryRow("SELECT "+projectColumns+" FROM projects WHERE project_name=?", name))
+func (s *Server) getProject(name string, dates ...string) (Project, error) {
+	date, err := s.resolveProjectDate(name, dates...)
+	if err != nil {
+		return Project{}, err
+	}
+	return scanProject(s.db.QueryRow("SELECT "+projectColumns+" FROM projects WHERE project_name=? AND success_date=?", name, date))
 }
 func validDate(value string, required bool) bool {
 	if value == "" {
@@ -32,17 +36,21 @@ func validDate(value string, required bool) bool {
 	return err == nil
 }
 func validateProject(p *Project) error {
+	p.SuccessDate = strings.TrimSpace(p.SuccessDate)
+	if !validSuccessDate(p.SuccessDate) {
+		return fmt.Errorf("申报成功日期不能为空，格式须为 YYYY 或 YYYY-MM-DD")
+	}
 	p.ProjectName = strings.TrimSpace(p.ProjectName)
 	if p.ProjectName == "" {
 		return fmt.Errorf("项目名称不能为空")
 	}
-	if p.ProjectYear < 1 {
+	if p.ProjectYear < 0 || p.ProjectYear > 2200 {
 		return fmt.Errorf("项目年份必须有效")
 	}
-	if p.TotalFundingCents < 0 || p.ContractAmountCents < 0 {
-		return fmt.Errorf("金额不能为负数")
+	if err := validateLedger(p); err != nil {
+		return err
 	}
-	if !validDate(p.PlannedStartDate, false) || !validDate(p.PlannedEndDate, false) || !validDate(p.SuccessDate, false) {
+	if !validDate(p.PlannedStartDate, false) || !validDate(p.PlannedEndDate, false) {
 		return fmt.Errorf("日期格式必须为 YYYY-MM-DD")
 	}
 	if p.PlannedStartDate != "" && p.PlannedEndDate != "" && p.PlannedStartDate > p.PlannedEndDate {
@@ -71,10 +79,10 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	p.UpdatedBy = u.Name
 	p.UpdatedAt = now
 	p.Version = 1
-	_, err := s.db.Exec(`INSERT INTO projects(project_name,project_no,region,source,type,specific_type,project_year,responsible_department,owner,lead_participating_units,total_funding_cents,contract_amount_cents,planned_start_date,planned_end_date,success_date,role,internal_support_department,external_support_department,supervising_unit,archived,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, p.ProjectName, p.ProjectNo, p.Region, p.Source, p.Type, p.SpecificType, p.ProjectYear, p.ResponsibleDepartment, p.Owner, p.LeadParticipatingUnits, p.TotalFundingCents, p.ContractAmountCents, p.PlannedStartDate, p.PlannedEndDate, p.SuccessDate, p.Role, p.InternalSupportDepartment, p.ExternalSupportDepartment, p.SupervisingUnit, p.Archived, p.CreatedBy, p.CreatedAt, p.UpdatedBy, p.UpdatedAt, p.Version)
+	_, err := insertProject(s.db, p)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			conflict(w, "项目名称已存在")
+			conflict(w, "同名同申报成功日期项目已存在")
 		} else {
 			internal(w, err)
 		}
@@ -106,7 +114,7 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err.Error())
 		return
 	}
-	old, err := s.getProject(original)
+	old, err := s.getProject(original, requestProjectDate(r))
 	if err == sql.ErrNoRows {
 		notFound(w, "项目不存在")
 		return
@@ -122,10 +130,10 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE projects SET project_name=?,project_no=?,region=?,source=?,type=?,specific_type=?,project_year=?,responsible_department=?,owner=?,lead_participating_units=?,total_funding_cents=?,contract_amount_cents=?,planned_start_date=?,planned_end_date=?,success_date=?,role=?,internal_support_department=?,external_support_department=?,supervising_unit=?,archived=?,updated_by=?,updated_at=?,version=version+1 WHERE project_name=? AND version=?`, p.ProjectName, p.ProjectNo, p.Region, p.Source, p.Type, p.SpecificType, p.ProjectYear, p.ResponsibleDepartment, p.Owner, p.LeadParticipatingUnits, p.TotalFundingCents, p.ContractAmountCents, p.PlannedStartDate, p.PlannedEndDate, p.SuccessDate, p.Role, p.InternalSupportDepartment, p.ExternalSupportDepartment, p.SupervisingUnit, p.Archived, u.Name, now, original, p.Version)
+	res, err := tx.Exec(`UPDATE projects SET project_classification=?,wbs=?,application_date=?,acceptance_date=?,project_status=?,lead_unit=?,principal_investigator=?,topic_lead_unit=?,topic_leader=?,undertaking_company=?,technical_direction=?,introduction=?,research_content=?,management_agency=?,national_funding=?,self_funding=?,matching_funding=?,company_national_funding=?,company_self_funding=?,company_matching_funding=?,has_matching=?,health_status=?,health_reason=?,project_name=?,project_no=?,region=?,source=?,type=?,specific_type=?,project_year=?,responsible_department=?,owner=?,lead_participating_units=?,total_funding=?,company_total_funding=?,planned_start_date=?,planned_end_date=?,success_date=?,role=?,internal_support_department=?,external_support_department=?,supervising_unit=?,archived=?,updated_by=?,updated_at=?,version=version+1 WHERE project_name=? AND success_date=? AND version=?`, p.ProjectClassification, p.WBS, p.ApplicationDate, p.AcceptanceDate, p.ProjectStatus, p.LeadUnit, p.PrincipalInvestigator, p.TopicLeadUnit, p.TopicLeader, p.UndertakingCompany, p.TechnicalDirection, p.Introduction, p.ResearchContent, p.ManagementAgency, p.NationalFunding, p.SelfFunding, p.MatchingFunding, p.CompanyNationalFunding, p.CompanySelfFunding, p.CompanyMatchingFunding, p.HasMatching, p.HealthStatus, p.HealthReason, p.ProjectName, p.ProjectNo, p.Region, p.Source, p.Type, p.SpecificType, p.ProjectYear, p.ResponsibleDepartment, p.Owner, p.LeadParticipatingUnits, p.TotalFunding, p.CompanyTotalFunding, p.PlannedStartDate, p.PlannedEndDate, p.SuccessDate, p.Role, p.InternalSupportDepartment, p.ExternalSupportDepartment, p.SupervisingUnit, p.Archived, u.Name, now, original, old.SuccessDate, p.Version)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			conflict(w, "项目名称已存在")
+			conflict(w, "同名同申报成功日期项目已存在")
 		} else {
 			internal(w, err)
 		}
@@ -136,8 +144,8 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 		conflict(w, "项目已被其他用户修改，请刷新后重试")
 		return
 	}
-	if p.ProjectName != original {
-		if _, err = tx.Exec("UPDATE audit_logs SET project_name=? WHERE project_name=?", p.ProjectName, original); err != nil {
+	if p.ProjectName != original || p.SuccessDate != old.SuccessDate {
+		if _, err = tx.Exec("UPDATE audit_logs SET project_name=?,project_success_date=? WHERE project_name=? AND project_success_date=?", p.ProjectName, p.SuccessDate, original, old.SuccessDate); err != nil {
 			internal(w, err)
 			return
 		}
@@ -164,14 +172,15 @@ func (s *Server) renameProject(w http.ResponseWriter, r *http.Request) {
 	}
 	var q struct {
 		ProjectName    string `json:"projectName"`
+		SuccessDate    string `json:"successDate"`
 		NewProjectName string `json:"newProjectName"`
 		Version        int64  `json:"version"`
 	}
-	if decode(r, &q) != nil {
+	if decode(r, &q) != nil || !validSuccessDate(q.SuccessDate) {
 		badRequest(w, "请求格式错误")
 		return
 	}
-	p, err := s.getProject(strings.TrimSpace(q.ProjectName))
+	p, err := s.getProject(strings.TrimSpace(q.ProjectName), q.SuccessDate)
 	if err == sql.ErrNoRows {
 		notFound(w, "项目不存在")
 		return
@@ -185,7 +194,7 @@ func (s *Server) renameProject(w http.ResponseWriter, r *http.Request) {
 	b, _ := json.Marshal(p)
 	r.Body = http.NoBody
 	clone := r.Clone(r.Context())
-	clone.URL.RawQuery = "projectName=" + url.QueryEscape(q.ProjectName)
+	clone.URL.RawQuery = "projectName=" + url.QueryEscape(q.ProjectName) + "&successDate=" + url.QueryEscape(q.SuccessDate)
 	clone.Body = newJSONBody(b)
 	s.updateProject(w, clone)
 }
@@ -200,7 +209,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "projectName 不能为空")
 		return
 	}
-	res, err := s.db.Exec("DELETE FROM projects WHERE project_name=?", name)
+	res, err := s.db.Exec("DELETE FROM projects WHERE project_name=? AND success_date=?", name, requestProjectDate(r))
 	if err != nil {
 		internal(w, err)
 		return
@@ -210,7 +219,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		notFound(w, "项目不存在")
 		return
 	}
-	s.audit(name, "project", name, "delete", u.Name, nil, nil)
+	s.audit(name, "project", name, "delete", u.Name, nil, nil, requestProjectDate(r))
 	jsonOut(w, 200, map[string]string{"status": "deleted"})
 }
 func (s *Server) clearProjects(w http.ResponseWriter, r *http.Request) {
@@ -229,12 +238,15 @@ func (s *Server) clearProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 type ProjectListItem struct {
-	Project            Project       `json:"project"`
-	CurrentStatus      *StatusRecord `json:"currentStatus"`
-	NextMilestone      *Milestone    `json:"nextMilestone"`
-	TimeProgress       *float64      `json:"timeProgress"`
-	FundingEvaluation  *Evaluation   `json:"fundingEvaluation"`
-	OutcomeEvaluations []Evaluation  `json:"outcomeEvaluations"`
+	FundingEvaluations []Evaluation     `json:"fundingEvaluations"`
+	Funding            []FundingSummary `json:"funding"`
+	Health             HealthAssessment `json:"health"`
+	Project            Project          `json:"project"`
+	CurrentStatus      *StatusRecord    `json:"currentStatus"`
+	NextMilestone      *Milestone       `json:"nextMilestone"`
+	TimeProgress       *float64         `json:"timeProgress"`
+	FundingEvaluation  *Evaluation      `json:"fundingEvaluation"`
+	OutcomeEvaluations []Evaluation     `json:"outcomeEvaluations"`
 	milestones         []Milestone
 }
 
@@ -245,7 +257,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	where := []string{"1=1"}
 	args := []any{}
-	filters := []struct{ key, col string }{{"region", "region"}, {"type", "type"}, {"specificType", "specific_type"}, {"responsibleDepartment", "responsible_department"}, {"owner", "owner"}}
+	filters := []struct{ key, col string }{{"region", "region"}, {"type", "type"}, {"specificType", "specific_type"}, {"responsibleDepartment", "responsible_department"}, {"owner", "owner"}, {"projectClassification", "project_classification"}, {"supervisingUnit", "supervising_unit"}, {"projectSource", "source"}, {"projectStatus", "project_status"}, {"undertakingRole", "role"}, {"undertakingCompany", "undertaking_company"}, {"technicalDirection", "technical_direction"}, {"hasMatching", "has_matching"}}
 	for _, f := range filters {
 		if v := q.Get(f.key); v != "" {
 			where = append(where, f.col+"=?")
@@ -253,8 +265,8 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if v := q.Get("keyword"); v != "" {
-		where = append(where, "project_name LIKE ?")
-		args = append(args, "%"+v+"%")
+		where = append(where, "(project_name LIKE ? OR project_no LIKE ? OR wbs LIKE ?)")
+		args = append(args, "%"+v+"%", "%"+v+"%", "%"+v+"%")
 	}
 	if v := q.Get("projectYear"); v != "" {
 		where = append(where, "project_year=?")
@@ -297,15 +309,34 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	if asOf == "" {
 		asOf = time.Now().Format("2006-01-02")
 	}
+	if !validDate(asOf, true) {
+		badRequest(w, "统计日期格式必须为 YYYY-MM-DD")
+		return
+	}
 	items := make([]ProjectListItem, 0, len(projects))
 	for _, p := range projects {
 		item := s.enrichProject(p, asOf)
+		item.FundingEvaluation = nil
+		for i := range item.FundingEvaluations {
+			if item.FundingEvaluations[i].FundingSource == q.Get("fundingSource") || q.Get("fundingSource") == "" && item.FundingEvaluations[i].FundingSource == "national" {
+				item.FundingEvaluation = &item.FundingEvaluations[i]
+				break
+			}
+		}
 		if !matchesDerived(item, q) {
 			continue
 		}
 		items = append(items, item)
 	}
 	sortProjectItems(items, q.Get("sortBy"), q.Get("sortOrder") == "desc")
+	if q.Get("namesOnly") == "true" {
+		names := make([]ProjectIdentity, len(items))
+		for i, item := range items {
+			names[i] = ProjectIdentity{item.Project.ProjectName, item.Project.SuccessDate}
+		}
+		jsonOut(w, 200, names)
+		return
+	}
 	page := positiveInt(q.Get("page"), 1)
 	pageSize := positiveInt(q.Get("pageSize"), 20)
 	if pageSize > 200 {
@@ -325,11 +356,14 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) enrichProject(p Project, asOf string) ProjectListItem {
 	item := ProjectListItem{Project: p, OutcomeEvaluations: []Evaluation{}}
-	statuses, _ := s.fetchStatuses(p.ProjectName)
-	if len(statuses) > 0 {
-		item.CurrentStatus = &statuses[0]
+	statuses, _ := s.fetchStatuses(p.ProjectName, p.SuccessDate)
+	for i := range statuses {
+		if len(statuses[i].RecordedAt) >= 10 && statuses[i].RecordedAt[:10] <= asOf {
+			item.CurrentStatus = &statuses[i]
+			break
+		}
 	}
-	milestones, _ := s.fetchMilestones(p.ProjectName)
+	milestones, _ := s.fetchMilestones(p.ProjectName, p.SuccessDate)
 	item.milestones = milestones
 	for i := range milestones {
 		if milestones[i].Status != "已完成" && milestones[i].Status != "已取消" && (item.NextMilestone == nil || milestones[i].PlannedDate < item.NextMilestone.PlannedDate) {
@@ -350,19 +384,30 @@ func (s *Server) enrichProject(p Project, asOf string) ProjectListItem {
 		}
 		item.TimeProgress = &rate
 	}
-	evals, _ := s.calculate(p.ProjectName, asOf)
+	evals, _ := s.calculate(p.ProjectName, asOf, p.SuccessDate)
 	for i := range evals {
 		e := evals[i]
 		if e.MetricCode == "funding" {
 			item.FundingEvaluation = &e
+			item.FundingEvaluations = append(item.FundingEvaluations, e)
 		} else {
 			item.OutcomeEvaluations = append(item.OutcomeEvaluations, e)
 		}
 	}
+	actuals, _ := s.fetchActuals(p.ProjectName, p.SuccessDate)
+	item.Funding = fundingSummary(p, actuals, asOf)
+	item.Health = assessHealth(p, milestones, statuses, evals, asOf, actuals)
 	return item
 }
 func matchesDerived(x ProjectListItem, q mapQuery) bool {
-	if v := q.Get("stage"); v != "" && (x.CurrentStatus == nil || x.CurrentStatus.Stage != v) {
+	if v := q.Get("healthStatus"); v != "" && x.Health.Status != v {
+		return false
+	}
+	stage := x.Project.ProjectStatus
+	if x.CurrentStatus != nil && x.CurrentStatus.Stage != "" {
+		stage = x.CurrentStatus.Stage
+	}
+	if v := q.Get("stage"); v != "" && stage != v {
 		return false
 	}
 	if v := q.Get("riskLevel"); v != "" && (x.CurrentStatus == nil || x.CurrentStatus.RiskLevel != v) {
@@ -548,7 +593,7 @@ func (s *Server) projectDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.URL.Query().Get("projectName")
-	p, err := s.getProject(name)
+	p, err := s.getProject(name, requestProjectDate(r))
 	if err == sql.ErrNoRows {
 		notFound(w, "项目不存在")
 		return
@@ -561,16 +606,16 @@ func (s *Server) projectDetail(w http.ResponseWriter, r *http.Request) {
 	if asOf == "" {
 		asOf = time.Now().Format("2006-01-02")
 	}
-	ms, _ := s.fetchMilestones(name)
-	reqs, _ := s.fetchRequirements(name)
-	actuals, _ := s.fetchActuals(name)
-	statuses, _ := s.fetchStatuses(name)
-	evals, err := s.calculate(name, asOf)
+	ms, _ := s.fetchMilestones(name, p.SuccessDate)
+	reqs, _ := s.fetchRequirements(name, p.SuccessDate)
+	actuals, _ := s.fetchActuals(name, p.SuccessDate)
+	statuses, _ := s.fetchStatuses(name, p.SuccessDate)
+	evals, err := s.calculate(name, asOf, p.SuccessDate)
 	if err != nil {
 		internal(w, err)
 		return
 	}
-	jsonOut(w, 200, ProjectDetail{Project: p, Milestones: ms, Requirements: reqs, Actuals: actuals, Statuses: statuses, Evaluation: evals, AsOfDate: asOf})
+	jsonOut(w, 200, ProjectDetail{Funding: fundingSummary(p, actuals, asOf), Project: p, Milestones: ms, Requirements: reqs, Actuals: actuals, Statuses: statuses, Evaluation: evals, AsOfDate: asOf, Health: assessHealth(p, ms, statuses, evals, asOf, actuals)})
 }
 
 func positiveInt(raw string, fallback int) int {
@@ -580,11 +625,11 @@ func positiveInt(raw string, fallback int) int {
 	}
 	return v
 }
-func (s *Server) audit(projectName, objectType, recordKey, action, operator string, before, after any) {
-	_, _ = s.db.Exec("INSERT INTO audit_logs(project_name,object_type,record_key,action,operator,operated_at,before_json,after_json) VALUES(?,?,?,?,?,?,?,?)", projectName, objectType, recordKey, action, operator, time.Now().UTC().Format(time.RFC3339Nano), jsonString(before), jsonString(after))
+func (s *Server) audit(projectName, objectType, recordKey, action, operator string, before, after any, dates ...string) {
+	_, _ = s.db.Exec("INSERT INTO audit_logs(project_name,project_success_date,object_type,record_key,action,operator,operated_at,before_json,after_json) VALUES(?,?,?,?,?,?,?,?,?)", projectName, auditProjectDate(before, after, dates...), objectType, recordKey, action, operator, time.Now().UTC().Format(time.RFC3339Nano), jsonString(before), jsonString(after))
 }
-func insertAudit(tx *sql.Tx, projectName, objectType, recordKey, action, operator string, before, after any) error {
-	_, err := tx.Exec("INSERT INTO audit_logs(project_name,object_type,record_key,action,operator,operated_at,before_json,after_json) VALUES(?,?,?,?,?,?,?,?)", projectName, objectType, recordKey, action, operator, time.Now().UTC().Format(time.RFC3339Nano), jsonString(before), jsonString(after))
+func insertAudit(tx *sql.Tx, projectName, objectType, recordKey, action, operator string, before, after any, dates ...string) error {
+	_, err := tx.Exec("INSERT INTO audit_logs(project_name,project_success_date,object_type,record_key,action,operator,operated_at,before_json,after_json) VALUES(?,?,?,?,?,?,?,?,?)", projectName, auditProjectDate(before, after, dates...), objectType, recordKey, action, operator, time.Now().UTC().Format(time.RFC3339Nano), jsonString(before), jsonString(after))
 	return err
 }
 func jsonString(v any) any {
@@ -599,3 +644,11 @@ type byteReadCloser struct{ *strings.Reader }
 
 func (b byteReadCloser) Close() error     { return nil }
 func newJSONBody(b []byte) byteReadCloser { return byteReadCloser{strings.NewReader(string(b))} }
+
+type projectExecer interface {
+	Exec(string, ...any) (sql.Result, error)
+}
+
+func insertProject(db projectExecer, p Project) (sql.Result, error) {
+	return db.Exec(`INSERT INTO projects(project_name,project_no,region,source,type,specific_type,project_year,responsible_department,owner,lead_participating_units,total_funding,company_total_funding,planned_start_date,planned_end_date,success_date,role,internal_support_department,external_support_department,supervising_unit,archived,created_by,created_at,updated_by,updated_at,version,project_classification,wbs,application_date,acceptance_date,project_status,lead_unit,principal_investigator,topic_lead_unit,topic_leader,undertaking_company,technical_direction,introduction,research_content,management_agency,national_funding,self_funding,matching_funding,company_national_funding,company_self_funding,company_matching_funding,has_matching,health_status,health_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, p.ProjectName, p.ProjectNo, p.Region, p.Source, p.Type, p.SpecificType, p.ProjectYear, p.ResponsibleDepartment, p.Owner, p.LeadParticipatingUnits, p.TotalFunding, p.CompanyTotalFunding, p.PlannedStartDate, p.PlannedEndDate, p.SuccessDate, p.Role, p.InternalSupportDepartment, p.ExternalSupportDepartment, p.SupervisingUnit, p.Archived, p.CreatedBy, p.CreatedAt, p.UpdatedBy, p.UpdatedAt, p.Version, p.ProjectClassification, p.WBS, p.ApplicationDate, p.AcceptanceDate, p.ProjectStatus, p.LeadUnit, p.PrincipalInvestigator, p.TopicLeadUnit, p.TopicLeader, p.UndertakingCompany, p.TechnicalDirection, p.Introduction, p.ResearchContent, p.ManagementAgency, p.NationalFunding, p.SelfFunding, p.MatchingFunding, p.CompanyNationalFunding, p.CompanySelfFunding, p.CompanyMatchingFunding, p.HasMatching, p.HealthStatus, p.HealthReason)
+}

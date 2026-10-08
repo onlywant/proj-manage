@@ -18,12 +18,11 @@ test('overdue, same-day, completed, and cancelled nodes are distinguished', () =
   assert.equal(summary.total, 3)
   assert.equal(summary.rate, 1 / 3)
 })
-test('partial weights fall back to node counts; complete weights use their total', () => {
+test('legacy weights never affect completion by node count', () => {
   const completed = node({ status: '已完成', weight: 40 })
   assert.equal(milestoneSummary([completed, node({ id: 2 })], today, today).rate, .5)
   const weighted = milestoneSummary([completed, node({ id: 2, weight: 60 })], today, today)
-  assert.equal(weighted.rate, .4)
-  assert.equal(weighted.weighted, true)
+  assert.equal(weighted.rate, .5)
 })
 test('missing nodes or invalid project dates do not manufacture a percentage', () => {
   assert.equal(milestoneSummary([], today, today).rate, undefined)

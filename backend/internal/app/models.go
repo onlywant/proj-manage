@@ -10,10 +10,6 @@ type User struct {
 }
 
 type Dictionary struct {
-	Provinces         []string `json:"provinces"`
-	ProjectTypes      []string `json:"projectTypes"`
-	Stages            []string `json:"stages"`
-	RiskLevels        []string `json:"riskLevels"`
 	MilestoneStatuses []string `json:"milestoneStatuses"`
 	OutcomeCategories []string `json:"outcomeCategories"`
 }
@@ -29,8 +25,8 @@ type Project struct {
 	ResponsibleDepartment     string `json:"responsibleDepartment"`
 	Owner                     string `json:"owner"`
 	LeadParticipatingUnits    string `json:"leadParticipatingUnits"`
-	TotalFundingCents         int64  `json:"totalFundingCents"`
-	ContractAmountCents       int64  `json:"contractAmountCents"`
+	TotalFunding              string `json:"totalFunding"`
+	CompanyTotalFunding       string `json:"companyTotalFunding"`
 	PlannedStartDate          string `json:"plannedStartDate"`
 	PlannedEndDate            string `json:"plannedEndDate"`
 	SuccessDate               string `json:"successDate"`
@@ -44,9 +40,33 @@ type Project struct {
 	UpdatedBy                 string `json:"updatedBy"`
 	UpdatedAt                 string `json:"updatedAt"`
 	Version                   int64  `json:"version"`
+	ProjectClassification     string `json:"projectClassification"`
+	WBS                       string `json:"wbs"`
+	ApplicationDate           string `json:"applicationDate"`
+	AcceptanceDate            string `json:"acceptanceDate"`
+	ProjectStatus             string `json:"projectStatus"`
+	LeadUnit                  string `json:"leadUnit"`
+	PrincipalInvestigator     string `json:"principalInvestigator"`
+	TopicLeadUnit             string `json:"topicLeadUnit"`
+	TopicLeader               string `json:"topicLeader"`
+	UndertakingCompany        string `json:"undertakingCompany"`
+	TechnicalDirection        string `json:"technicalDirection"`
+	Introduction              string `json:"introduction"`
+	ResearchContent           string `json:"researchContent"`
+	ManagementAgency          string `json:"managementAgency"`
+	NationalFunding           string `json:"nationalFunding"`
+	SelfFunding               string `json:"selfFunding"`
+	MatchingFunding           string `json:"matchingFunding"`
+	CompanyNationalFunding    string `json:"companyNationalFunding"`
+	CompanySelfFunding        string `json:"companySelfFunding"`
+	CompanyMatchingFunding    string `json:"companyMatchingFunding"`
+	HasMatching               string `json:"hasMatching"`
+	HealthStatus              string `json:"healthStatus"`
+	HealthReason              string `json:"healthReason"`
 }
 
 type Milestone struct {
+	SuccessDate          string `json:"successDate"`
 	ID                   int64  `json:"id"`
 	ProjectName          string `json:"projectName"`
 	Name                 string `json:"name"`
@@ -74,42 +94,47 @@ type MetricDefinition struct {
 }
 
 type Requirement struct {
-	ID                  int64  `json:"id"`
-	ProjectName         string `json:"projectName"`
-	MilestoneID         *int64 `json:"milestoneId,omitempty"`
-	TargetDate          string `json:"targetDate"`
-	MetricCode          string `json:"metricCode"`
-	OutcomeCategory     string `json:"outcomeCategory"`
-	TargetValue         int64  `json:"targetValue"`
-	TargetMode          string `json:"targetMode"`
-	Comparison          string `json:"comparison"`
-	CalculationStrategy string `json:"calculationStrategy"`
-	Description         string `json:"description"`
-	CreatedBy           string `json:"createdBy"`
-	CreatedAt           string `json:"createdAt"`
-	UpdatedBy           string `json:"updatedBy"`
-	UpdatedAt           string `json:"updatedAt"`
-	Version             int64  `json:"version"`
+	SuccessDate         string  `json:"successDate"`
+	FundingSource       string  `json:"fundingSource"`
+	ID                  int64   `json:"id"`
+	ProjectName         string  `json:"projectName"`
+	MilestoneID         *int64  `json:"milestoneId,omitempty"`
+	TargetDate          string  `json:"targetDate"`
+	MetricCode          string  `json:"metricCode"`
+	OutcomeCategory     string  `json:"outcomeCategory"`
+	TargetValue         float64 `json:"targetValue"`
+	TargetMode          string  `json:"targetMode"`
+	Comparison          string  `json:"comparison"`
+	CalculationStrategy string  `json:"calculationStrategy"`
+	Description         string  `json:"description"`
+	CreatedBy           string  `json:"createdBy"`
+	CreatedAt           string  `json:"createdAt"`
+	UpdatedBy           string  `json:"updatedBy"`
+	UpdatedAt           string  `json:"updatedAt"`
+	Version             int64   `json:"version"`
 }
 
 type Actual struct {
-	ID              int64  `json:"id"`
-	ProjectName     string `json:"projectName"`
-	OccurredDate    string `json:"occurredDate"`
-	MetricCode      string `json:"metricCode"`
-	OutcomeCategory string `json:"outcomeCategory"`
-	Value           int64  `json:"value"`
-	Description     string `json:"description"`
-	Source          string `json:"source"`
-	Reference       string `json:"reference"`
-	CreatedBy       string `json:"createdBy"`
-	CreatedAt       string `json:"createdAt"`
-	UpdatedBy       string `json:"updatedBy"`
-	UpdatedAt       string `json:"updatedAt"`
-	Version         int64  `json:"version"`
+	SuccessDate     string  `json:"successDate"`
+	FundingSource   string  `json:"fundingSource"`
+	ID              int64   `json:"id"`
+	ProjectName     string  `json:"projectName"`
+	OccurredDate    string  `json:"occurredDate"`
+	MetricCode      string  `json:"metricCode"`
+	OutcomeCategory string  `json:"outcomeCategory"`
+	Value           float64 `json:"value"`
+	Description     string  `json:"description"`
+	Source          string  `json:"source"`
+	Reference       string  `json:"reference"`
+	CreatedBy       string  `json:"createdBy"`
+	CreatedAt       string  `json:"createdAt"`
+	UpdatedBy       string  `json:"updatedBy"`
+	UpdatedAt       string  `json:"updatedAt"`
+	Version         int64   `json:"version"`
 }
 
 type StatusRecord struct {
+	SuccessDate      string `json:"successDate"`
 	ID               int64  `json:"id"`
 	ProjectName      string `json:"projectName"`
 	RecordedAt       string `json:"recordedAt"`
@@ -129,11 +154,12 @@ type StatusRecord struct {
 }
 
 type Evaluation struct {
+	FundingSource       string   `json:"fundingSource"`
 	MetricCode          string   `json:"metricCode"`
 	OutcomeCategory     string   `json:"outcomeCategory,omitempty"`
-	RequiredValue       *int64   `json:"requiredValue"`
-	ActualValue         int64    `json:"actualValue"`
-	Difference          *int64   `json:"difference"`
+	RequiredValue       *float64 `json:"requiredValue"`
+	ActualValue         float64  `json:"actualValue"`
+	Difference          *float64 `json:"difference"`
 	CompletionRate      *float64 `json:"completionRate"`
 	Met                 *bool    `json:"met"`
 	TargetDate          string   `json:"targetDate,omitempty"`
@@ -142,11 +168,13 @@ type Evaluation struct {
 }
 
 type ProjectDetail struct {
-	Project      Project        `json:"project"`
-	Milestones   []Milestone    `json:"milestones"`
-	Requirements []Requirement  `json:"requirements"`
-	Actuals      []Actual       `json:"actuals"`
-	Statuses     []StatusRecord `json:"statuses"`
-	Evaluation   []Evaluation   `json:"evaluation"`
-	AsOfDate     string         `json:"asOfDate"`
+	Funding      []FundingSummary `json:"funding"`
+	Project      Project          `json:"project"`
+	Milestones   []Milestone      `json:"milestones"`
+	Requirements []Requirement    `json:"requirements"`
+	Actuals      []Actual         `json:"actuals"`
+	Statuses     []StatusRecord   `json:"statuses"`
+	Evaluation   []Evaluation     `json:"evaluation"`
+	Health       HealthAssessment `json:"health"`
+	AsOfDate     string           `json:"asOfDate"`
 }

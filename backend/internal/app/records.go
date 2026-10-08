@@ -13,6 +13,9 @@ func recordID(r *http.Request) (int64, error) { return strconv.ParseInt(r.PathVa
 func nowRFC() string                          { return time.Now().UTC().Format(time.RFC3339Nano) }
 func validMilestone(x *Milestone) error {
 	x.ProjectName = strings.TrimSpace(x.ProjectName)
+	if !validSuccessDate(x.SuccessDate) {
+		return fmt.Errorf("必须提供申报成功日期（YYYY 或 YYYY-MM-DD）")
+	}
 	x.Name = strings.TrimSpace(x.Name)
 	if x.ProjectName == "" || x.Name == "" || !validDate(x.PlannedDate, true) {
 		return fmt.Errorf("项目名称、里程碑名称和有效计划日期不能为空")
@@ -31,14 +34,18 @@ func validMilestone(x *Milestone) error {
 }
 func scanMilestone(row scanner) (Milestone, error) {
 	var x Milestone
-	err := row.Scan(&x.ID, &x.ProjectName, &x.Name, &x.PlannedDate, &x.ActualCompletionDate, &x.Status, &x.SortOrder, &x.WeightBasisPoints, &x.Description, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
+	err := row.Scan(&x.ID, &x.ProjectName, &x.SuccessDate, &x.Name, &x.PlannedDate, &x.ActualCompletionDate, &x.Status, &x.SortOrder, &x.WeightBasisPoints, &x.Description, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
 	return x, err
 }
 
-const milestoneCols = `id,project_name,name,planned_date,actual_completion_date,status,sort_order,weight_basis_points,description,created_by,created_at,updated_by,updated_at,version`
+const milestoneCols = `id,project_name,project_success_date,name,planned_date,actual_completion_date,status,sort_order,weight_basis_points,description,created_by,created_at,updated_by,updated_at,version`
 
-func (s *Server) fetchMilestones(name string) ([]Milestone, error) {
-	rows, err := s.db.Query("SELECT "+milestoneCols+" FROM project_milestones WHERE project_name=? ORDER BY planned_date,sort_order,id", name)
+func (s *Server) fetchMilestones(name string, dates ...string) ([]Milestone, error) {
+	date, resolveErr := s.resolveProjectDate(name, dates...)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	rows, err := s.db.Query("SELECT "+milestoneCols+" FROM project_milestones WHERE project_name=? AND project_success_date=? ORDER BY planned_date,sort_order,id", name, date)
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +67,7 @@ func (s *Server) listMilestones(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.require(w, r); !ok {
 		return
 	}
-	xs, err := s.fetchMilestones(r.URL.Query().Get("projectName"))
+	xs, err := s.fetchMilestones(r.URL.Query().Get("projectName"), requestProjectDate(r))
 	if err != nil {
 		internal(w, err)
 		return
@@ -99,7 +106,7 @@ func (s *Server) createMilestone(w http.ResponseWriter, r *http.Request) {
 	x.UpdatedBy = u.Name
 	x.UpdatedAt = now
 	x.Version = 1
-	res, e := s.db.Exec(`INSERT INTO project_milestones(project_name,name,planned_date,actual_completion_date,status,sort_order,weight_basis_points,description,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.Name, x.PlannedDate, x.ActualCompletionDate, x.Status, x.SortOrder, x.WeightBasisPoints, x.Description, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
+	res, e := s.db.Exec(`INSERT INTO project_milestones(project_name,project_success_date,name,planned_date,actual_completion_date,status,sort_order,weight_basis_points,description,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.SuccessDate, x.Name, x.PlannedDate, x.ActualCompletionDate, x.Status, x.SortOrder, x.WeightBasisPoints, x.Description, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
 	if e != nil {
 		writeConstraint(w, e)
 		return
@@ -133,13 +140,17 @@ func (s *Server) updateMilestone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x.ID = id
+	if x.ProjectName != old.ProjectName || x.SuccessDate != old.SuccessDate {
+		badRequest(w, "不能将记录移动到另一个项目或申报成功日期")
+		return
+	}
 	if e = validMilestone(&x); e != nil {
 		badRequest(w, e.Error())
 		return
 	}
 	x.UpdatedAt = nowRFC()
 	x.UpdatedBy = u.Name
-	res, e := s.db.Exec(`UPDATE project_milestones SET project_name=?,name=?,planned_date=?,actual_completion_date=?,status=?,sort_order=?,weight_basis_points=?,description=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.Name, x.PlannedDate, x.ActualCompletionDate, x.Status, x.SortOrder, x.WeightBasisPoints, x.Description, x.UpdatedBy, x.UpdatedAt, id, x.Version)
+	res, e := s.db.Exec(`UPDATE project_milestones SET project_name=?,project_success_date=?,name=?,planned_date=?,actual_completion_date=?,status=?,sort_order=?,weight_basis_points=?,description=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.SuccessDate, x.Name, x.PlannedDate, x.ActualCompletionDate, x.Status, x.SortOrder, x.WeightBasisPoints, x.Description, x.UpdatedBy, x.UpdatedAt, id, x.Version)
 	if e != nil {
 		writeConstraint(w, e)
 		return
@@ -163,9 +174,9 @@ func (s *Server) metricCategory(code string) (string, error) {
 	err := s.db.QueryRow("SELECT category FROM metric_definitions WHERE code=? AND enabled=1", code).Scan(&c)
 	return c, err
 }
-func (s *Server) validMetric(code, category string, value int64) error {
-	if value < 0 {
-		return fmt.Errorf("数值不能为负数")
+func (s *Server) validMetric(code, category string, value float64) error {
+	if !validMetricNumber(value) {
+		return fmt.Errorf("数值须为非负数，最多六位小数")
 	}
 	kind, e := s.metricCategory(code)
 	if e != nil {
@@ -174,6 +185,9 @@ func (s *Server) validMetric(code, category string, value int64) error {
 	if kind == "funding" && category != "" {
 		return fmt.Errorf("经费指标不能设置成果类别")
 	}
+	if kind == "outcome" && value != float64(int64(value)) {
+		return fmt.Errorf("成果数量必须为整数")
+	}
 	if kind == "outcome" && strings.TrimSpace(category) == "" {
 		return fmt.Errorf("成果指标必须设置成果类别")
 	}
@@ -181,12 +195,16 @@ func (s *Server) validMetric(code, category string, value int64) error {
 }
 func (s *Server) validRequirement(x *Requirement) error {
 	x.ProjectName = strings.TrimSpace(x.ProjectName)
+	if !validSuccessDate(x.SuccessDate) {
+		return fmt.Errorf("必须提供申报成功日期（YYYY 或 YYYY-MM-DD）")
+	}
 	if x.ProjectName == "" {
 		return fmt.Errorf("项目名称不能为空")
 	}
 	if x.MilestoneID != nil {
 		var project, plannedDate string
-		if e := s.db.QueryRow("SELECT project_name,planned_date FROM project_milestones WHERE id=?", *x.MilestoneID).Scan(&project, &plannedDate); e != nil || project != x.ProjectName {
+		var date string
+		if e := s.db.QueryRow("SELECT project_name,project_success_date,planned_date FROM project_milestones WHERE id=?", *x.MilestoneID).Scan(&project, &date, &plannedDate); e != nil || project != x.ProjectName || date != x.SuccessDate {
 			return fmt.Errorf("关联里程碑不属于该项目")
 		}
 		if x.TargetDate == "" {
@@ -195,6 +213,9 @@ func (s *Server) validRequirement(x *Requirement) error {
 	}
 	if !validDate(x.TargetDate, true) {
 		return fmt.Errorf("项目名称和有效目标日期不能为空")
+	}
+	if err := validateFundingSource(x.MetricCode, &x.FundingSource); err != nil {
+		return err
 	}
 	if e := s.validMetric(x.MetricCode, x.OutcomeCategory, x.TargetValue); e != nil {
 		return e
@@ -216,7 +237,7 @@ func (s *Server) validRequirement(x *Requirement) error {
 		return fmt.Errorf("计算策略与目标模式不匹配")
 	}
 	var existingMode, existingComparison string
-	err := s.db.QueryRow("SELECT target_mode,comparison FROM project_requirements WHERE project_name=? AND metric_code=? AND outcome_category=? AND id<>? LIMIT 1", x.ProjectName, x.MetricCode, x.OutcomeCategory, x.ID).Scan(&existingMode, &existingComparison)
+	err := s.db.QueryRow("SELECT target_mode,comparison FROM project_requirements WHERE project_name=? AND project_success_date=? AND metric_code=? AND outcome_category=? AND funding_source=? AND id<>? LIMIT 1", x.ProjectName, x.SuccessDate, x.MetricCode, x.OutcomeCategory, x.FundingSource, x.ID).Scan(&existingMode, &existingComparison)
 	if err != nil && err != sql.ErrNoRows {
 		return fmt.Errorf("读取现有要求失败")
 	}
@@ -226,15 +247,19 @@ func (s *Server) validRequirement(x *Requirement) error {
 	return nil
 }
 
-const requirementCols = `id,project_name,milestone_id,target_date,metric_code,outcome_category,target_value,target_mode,comparison,calculation_strategy,description,created_by,created_at,updated_by,updated_at,version`
+const requirementCols = `id,project_name,project_success_date,milestone_id,target_date,metric_code,outcome_category,funding_source,target_value,target_mode,comparison,calculation_strategy,description,created_by,created_at,updated_by,updated_at,version`
 
 func scanRequirement(row scanner) (Requirement, error) {
 	var x Requirement
-	err := row.Scan(&x.ID, &x.ProjectName, &x.MilestoneID, &x.TargetDate, &x.MetricCode, &x.OutcomeCategory, &x.TargetValue, &x.TargetMode, &x.Comparison, &x.CalculationStrategy, &x.Description, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
+	err := row.Scan(&x.ID, &x.ProjectName, &x.SuccessDate, &x.MilestoneID, &x.TargetDate, &x.MetricCode, &x.OutcomeCategory, &x.FundingSource, &x.TargetValue, &x.TargetMode, &x.Comparison, &x.CalculationStrategy, &x.Description, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
 	return x, err
 }
-func (s *Server) fetchRequirements(name string) ([]Requirement, error) {
-	rows, e := s.db.Query("SELECT "+requirementCols+" FROM project_requirements WHERE project_name=? ORDER BY target_date,id", name)
+func (s *Server) fetchRequirements(name string, dates ...string) ([]Requirement, error) {
+	date, resolveErr := s.resolveProjectDate(name, dates...)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	rows, e := s.db.Query("SELECT "+requirementCols+" FROM project_requirements WHERE project_name=? AND project_success_date=? ORDER BY target_date,id", name, date)
 	if e != nil {
 		return nil, e
 	}
@@ -256,7 +281,7 @@ func (s *Server) listRequirements(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.require(w, r); !ok {
 		return
 	}
-	xs, e := s.fetchRequirements(r.URL.Query().Get("projectName"))
+	xs, e := s.fetchRequirements(r.URL.Query().Get("projectName"), requestProjectDate(r))
 	if e != nil {
 		internal(w, e)
 		return
@@ -295,7 +320,7 @@ func (s *Server) createRequirement(w http.ResponseWriter, r *http.Request) {
 	x.UpdatedBy = u.Name
 	x.UpdatedAt = now
 	x.Version = 1
-	res, e := s.db.Exec(`INSERT INTO project_requirements(project_name,milestone_id,target_date,metric_code,outcome_category,target_value,target_mode,comparison,calculation_strategy,description,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.MilestoneID, x.TargetDate, x.MetricCode, x.OutcomeCategory, x.TargetValue, x.TargetMode, x.Comparison, x.CalculationStrategy, x.Description, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
+	res, e := s.db.Exec(`INSERT INTO project_requirements(project_name,project_success_date,milestone_id,target_date,metric_code,outcome_category,funding_source,target_value,target_mode,comparison,calculation_strategy,description,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.SuccessDate, x.MilestoneID, x.TargetDate, x.MetricCode, x.OutcomeCategory, x.FundingSource, decimalText(x.TargetValue), x.TargetMode, x.Comparison, x.CalculationStrategy, x.Description, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
 	if e != nil {
 		writeConstraint(w, e)
 		return
@@ -329,13 +354,17 @@ func (s *Server) updateRequirement(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x.ID = id
+	if x.ProjectName != old.ProjectName || x.SuccessDate != old.SuccessDate {
+		badRequest(w, "不能将记录移动到另一个项目或申报成功日期")
+		return
+	}
 	if e = s.validRequirement(&x); e != nil {
 		badRequest(w, e.Error())
 		return
 	}
 	x.UpdatedAt = nowRFC()
 	x.UpdatedBy = u.Name
-	res, e := s.db.Exec(`UPDATE project_requirements SET project_name=?,milestone_id=?,target_date=?,metric_code=?,outcome_category=?,target_value=?,target_mode=?,comparison=?,calculation_strategy=?,description=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.MilestoneID, x.TargetDate, x.MetricCode, x.OutcomeCategory, x.TargetValue, x.TargetMode, x.Comparison, x.CalculationStrategy, x.Description, x.UpdatedBy, x.UpdatedAt, id, x.Version)
+	res, e := s.db.Exec(`UPDATE project_requirements SET project_name=?,project_success_date=?,milestone_id=?,target_date=?,metric_code=?,outcome_category=?,funding_source=?,target_value=?,target_mode=?,comparison=?,calculation_strategy=?,description=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.SuccessDate, x.MilestoneID, x.TargetDate, x.MetricCode, x.OutcomeCategory, x.FundingSource, decimalText(x.TargetValue), x.TargetMode, x.Comparison, x.CalculationStrategy, x.Description, x.UpdatedBy, x.UpdatedAt, id, x.Version)
 	if e != nil {
 		writeConstraint(w, e)
 		return
@@ -356,21 +385,31 @@ func (s *Server) deleteRequirement(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) validActual(x *Actual) error {
 	x.ProjectName = strings.TrimSpace(x.ProjectName)
+	if !validSuccessDate(x.SuccessDate) {
+		return fmt.Errorf("必须提供申报成功日期（YYYY 或 YYYY-MM-DD）")
+	}
 	if x.ProjectName == "" || !validDate(x.OccurredDate, true) {
 		return fmt.Errorf("项目名称和有效发生日期不能为空")
+	}
+	if err := validateFundingSource(x.MetricCode, &x.FundingSource); err != nil {
+		return err
 	}
 	return s.validMetric(x.MetricCode, x.OutcomeCategory, x.Value)
 }
 
-const actualCols = `id,project_name,occurred_date,metric_code,outcome_category,value,description,source,reference,created_by,created_at,updated_by,updated_at,version`
+const actualCols = `id,project_name,project_success_date,occurred_date,metric_code,outcome_category,funding_source,value,description,source,reference,created_by,created_at,updated_by,updated_at,version`
 
 func scanActual(row scanner) (Actual, error) {
 	var x Actual
-	e := row.Scan(&x.ID, &x.ProjectName, &x.OccurredDate, &x.MetricCode, &x.OutcomeCategory, &x.Value, &x.Description, &x.Source, &x.Reference, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
+	e := row.Scan(&x.ID, &x.ProjectName, &x.SuccessDate, &x.OccurredDate, &x.MetricCode, &x.OutcomeCategory, &x.FundingSource, &x.Value, &x.Description, &x.Source, &x.Reference, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
 	return x, e
 }
-func (s *Server) fetchActuals(name string) ([]Actual, error) {
-	rows, e := s.db.Query("SELECT "+actualCols+" FROM project_actuals WHERE project_name=? ORDER BY occurred_date,id", name)
+func (s *Server) fetchActuals(name string, dates ...string) ([]Actual, error) {
+	date, resolveErr := s.resolveProjectDate(name, dates...)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	rows, e := s.db.Query("SELECT "+actualCols+" FROM project_actuals WHERE project_name=? AND project_success_date=? ORDER BY occurred_date,id", name, date)
 	if e != nil {
 		return nil, e
 	}
@@ -392,7 +431,7 @@ func (s *Server) listActuals(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.require(w, r); !ok {
 		return
 	}
-	xs, e := s.fetchActuals(r.URL.Query().Get("projectName"))
+	xs, e := s.fetchActuals(r.URL.Query().Get("projectName"), requestProjectDate(r))
 	if e != nil {
 		internal(w, e)
 		return
@@ -431,7 +470,7 @@ func (s *Server) createActual(w http.ResponseWriter, r *http.Request) {
 	x.UpdatedBy = u.Name
 	x.UpdatedAt = now
 	x.Version = 1
-	res, e := s.db.Exec(`INSERT INTO project_actuals(project_name,occurred_date,metric_code,outcome_category,value,description,source,reference,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.OccurredDate, x.MetricCode, x.OutcomeCategory, x.Value, x.Description, x.Source, x.Reference, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
+	res, e := s.db.Exec(`INSERT INTO project_actuals(project_name,project_success_date,occurred_date,metric_code,outcome_category,funding_source,value,description,source,reference,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.SuccessDate, x.OccurredDate, x.MetricCode, x.OutcomeCategory, x.FundingSource, decimalText(x.Value), x.Description, x.Source, x.Reference, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
 	if e != nil {
 		writeConstraint(w, e)
 		return
@@ -465,13 +504,17 @@ func (s *Server) updateActual(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x.ID = id
+	if x.ProjectName != old.ProjectName || x.SuccessDate != old.SuccessDate {
+		badRequest(w, "不能将记录移动到另一个项目或申报成功日期")
+		return
+	}
 	if e = s.validActual(&x); e != nil {
 		badRequest(w, e.Error())
 		return
 	}
 	x.UpdatedAt = nowRFC()
 	x.UpdatedBy = u.Name
-	res, e := s.db.Exec(`UPDATE project_actuals SET project_name=?,occurred_date=?,metric_code=?,outcome_category=?,value=?,description=?,source=?,reference=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.OccurredDate, x.MetricCode, x.OutcomeCategory, x.Value, x.Description, x.Source, x.Reference, x.UpdatedBy, x.UpdatedAt, id, x.Version)
+	res, e := s.db.Exec(`UPDATE project_actuals SET project_name=?,project_success_date=?,occurred_date=?,metric_code=?,outcome_category=?,funding_source=?,value=?,description=?,source=?,reference=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.SuccessDate, x.OccurredDate, x.MetricCode, x.OutcomeCategory, x.FundingSource, decimalText(x.Value), x.Description, x.Source, x.Reference, x.UpdatedBy, x.UpdatedAt, id, x.Version)
 	if e != nil {
 		writeConstraint(w, e)
 		return
@@ -492,6 +535,9 @@ func (s *Server) deleteActual(w http.ResponseWriter, r *http.Request) {
 
 func validStatus(x *StatusRecord) error {
 	x.ProjectName = strings.TrimSpace(x.ProjectName)
+	if !validSuccessDate(x.SuccessDate) {
+		return fmt.Errorf("必须提供申报成功日期（YYYY 或 YYYY-MM-DD）")
+	}
 	if x.ProjectName == "" {
 		return fmt.Errorf("项目名称不能为空")
 	}
@@ -509,15 +555,19 @@ func validStatus(x *StatusRecord) error {
 	return nil
 }
 
-const statusCols = `id,project_name,recorded_at,stage,risk_level,needs_attention,current_situation,risk_description,action_taken,action_result,next_plan,created_by,created_at,updated_by,updated_at,version`
+const statusCols = `id,project_name,project_success_date,recorded_at,stage,risk_level,needs_attention,current_situation,risk_description,action_taken,action_result,next_plan,created_by,created_at,updated_by,updated_at,version`
 
 func scanStatus(row scanner) (StatusRecord, error) {
 	var x StatusRecord
-	e := row.Scan(&x.ID, &x.ProjectName, &x.RecordedAt, &x.Stage, &x.RiskLevel, &x.NeedsAttention, &x.CurrentSituation, &x.RiskDescription, &x.ActionTaken, &x.ActionResult, &x.NextPlan, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
+	e := row.Scan(&x.ID, &x.ProjectName, &x.SuccessDate, &x.RecordedAt, &x.Stage, &x.RiskLevel, &x.NeedsAttention, &x.CurrentSituation, &x.RiskDescription, &x.ActionTaken, &x.ActionResult, &x.NextPlan, &x.CreatedBy, &x.CreatedAt, &x.UpdatedBy, &x.UpdatedAt, &x.Version)
 	return x, e
 }
-func (s *Server) fetchStatuses(name string) ([]StatusRecord, error) {
-	rows, e := s.db.Query("SELECT "+statusCols+" FROM project_status_records WHERE project_name=? ORDER BY recorded_at DESC,id DESC", name)
+func (s *Server) fetchStatuses(name string, dates ...string) ([]StatusRecord, error) {
+	date, resolveErr := s.resolveProjectDate(name, dates...)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	rows, e := s.db.Query("SELECT "+statusCols+" FROM project_status_records WHERE project_name=? AND project_success_date=? ORDER BY recorded_at DESC,id DESC", name, date)
 	if e != nil {
 		return nil, e
 	}
@@ -539,7 +589,7 @@ func (s *Server) listStatuses(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.require(w, r); !ok {
 		return
 	}
-	xs, e := s.fetchStatuses(r.URL.Query().Get("projectName"))
+	xs, e := s.fetchStatuses(r.URL.Query().Get("projectName"), requestProjectDate(r))
 	if e != nil {
 		internal(w, e)
 		return
@@ -578,7 +628,7 @@ func (s *Server) createStatus(w http.ResponseWriter, r *http.Request) {
 	x.UpdatedBy = u.Name
 	x.UpdatedAt = now
 	x.Version = 1
-	res, e := s.db.Exec(`INSERT INTO project_status_records(project_name,recorded_at,stage,risk_level,needs_attention,current_situation,risk_description,action_taken,action_result,next_plan,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.RecordedAt, x.Stage, x.RiskLevel, x.NeedsAttention, x.CurrentSituation, x.RiskDescription, x.ActionTaken, x.ActionResult, x.NextPlan, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
+	res, e := s.db.Exec(`INSERT INTO project_status_records(project_name,project_success_date,recorded_at,stage,risk_level,needs_attention,current_situation,risk_description,action_taken,action_result,next_plan,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, x.ProjectName, x.SuccessDate, x.RecordedAt, x.Stage, x.RiskLevel, x.NeedsAttention, x.CurrentSituation, x.RiskDescription, x.ActionTaken, x.ActionResult, x.NextPlan, x.CreatedBy, x.CreatedAt, x.UpdatedBy, x.UpdatedAt)
 	if e != nil {
 		writeConstraint(w, e)
 		return
@@ -612,13 +662,17 @@ func (s *Server) updateStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x.ID = id
+	if x.ProjectName != old.ProjectName || x.SuccessDate != old.SuccessDate {
+		badRequest(w, "不能将记录移动到另一个项目或申报成功日期")
+		return
+	}
 	if e = validStatus(&x); e != nil {
 		badRequest(w, e.Error())
 		return
 	}
 	x.UpdatedAt = nowRFC()
 	x.UpdatedBy = u.Name
-	res, e := s.db.Exec(`UPDATE project_status_records SET project_name=?,recorded_at=?,stage=?,risk_level=?,needs_attention=?,current_situation=?,risk_description=?,action_taken=?,action_result=?,next_plan=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.RecordedAt, x.Stage, x.RiskLevel, x.NeedsAttention, x.CurrentSituation, x.RiskDescription, x.ActionTaken, x.ActionResult, x.NextPlan, x.UpdatedBy, x.UpdatedAt, id, x.Version)
+	res, e := s.db.Exec(`UPDATE project_status_records SET project_name=?,project_success_date=?,recorded_at=?,stage=?,risk_level=?,needs_attention=?,current_situation=?,risk_description=?,action_taken=?,action_result=?,next_plan=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, x.ProjectName, x.SuccessDate, x.RecordedAt, x.Stage, x.RiskLevel, x.NeedsAttention, x.CurrentSituation, x.RiskDescription, x.ActionTaken, x.ActionResult, x.NextPlan, x.UpdatedBy, x.UpdatedAt, id, x.Version)
 	if e != nil {
 		writeConstraint(w, e)
 		return
@@ -676,7 +730,8 @@ func (s *Server) deleteRecord(w http.ResponseWriter, r *http.Request, kind, tabl
 		return
 	}
 	var project string
-	e = s.db.QueryRow("SELECT project_name FROM "+table+" WHERE id=?", id).Scan(&project)
+	var date string
+	e = s.db.QueryRow("SELECT project_name,project_success_date FROM "+table+" WHERE id=?", id).Scan(&project, &date)
 	if e == sql.ErrNoRows {
 		notFound(w, "记录不存在")
 		return
@@ -694,6 +749,6 @@ func (s *Server) deleteRecord(w http.ResponseWriter, r *http.Request, kind, tabl
 		notFound(w, "记录不存在")
 		return
 	}
-	s.audit(project, kind, strconv.FormatInt(id, 10), "delete", u.Name, nil, nil)
+	s.audit(project, kind, strconv.FormatInt(id, 10), "delete", u.Name, nil, nil, date)
 	jsonOut(w, 200, map[string]string{"status": "deleted"})
 }

@@ -25,6 +25,14 @@ func call(t *testing.T, s *Server, method, path, bearer string, value any) *http
 	if value != nil {
 		body, _ = json.Marshal(value)
 	}
+	// Existing single-project fixtures use successDate=2026; identity boundary tests use raw requests.
+	parsed, _ := url.Parse(path)
+	if parsed.Query().Get("projectName") != "" && parsed.Query().Get("successDate") == "" {
+		values := parsed.Query()
+		values.Set("successDate", "2026")
+		parsed.RawQuery = values.Encode()
+		path = parsed.String()
+	}
 	r := httptest.NewRequest(method, path, bytes.NewReader(body))
 	if bearer != "" {
 		r.Header.Set("Authorization", "Bearer "+bearer)
@@ -66,7 +74,7 @@ func loginToken(t *testing.T, s *Server, username, password string) string {
 }
 func createProjectForTest(t *testing.T, s *Server, token, name string) Project {
 	t.Helper()
-	p := Project{ProjectName: name, ProjectNo: "P-1", Region: "江苏", Type: "科技项目", SpecificType: "研发", ProjectYear: 2026, Owner: "张三", TotalFundingCents: 10001, ContractAmountCents: 9001, PlannedStartDate: "2026-01-01", PlannedEndDate: "2026-12-31"}
+	p := Project{SuccessDate: "2026", ProjectName: name, ProjectNo: "P-1", Region: "江苏", Type: "科技项目", SpecificType: "研发", ProjectYear: 2026, Owner: "张三", TotalFunding: "10001", CompanyTotalFunding: "9001", PlannedStartDate: "2026-01-01", PlannedEndDate: "2026-12-31"}
 	w := call(t, s, http.MethodPost, "/api/projects", token, p)
 	if w.Code != 201 {
 		t.Fatalf("create project %d: %s", w.Code, w.Body.String())
@@ -84,12 +92,12 @@ func TestProjectNamePrimaryKeyAndCascadeRename(t *testing.T) {
 		t.Fatalf("duplicate project=%d: %s", w.Code, w.Body.String())
 	}
 	var m Milestone
-	w := call(t, s, http.MethodPost, "/api/milestones", admin, Milestone{ProjectName: p.ProjectName, Name: "中期", PlannedDate: "2026-06-01", Status: "未开始"})
+	w := call(t, s, http.MethodPost, "/api/milestones", admin, Milestone{SuccessDate: "2026", ProjectName: p.ProjectName, Name: "中期", PlannedDate: "2026-06-01", Status: "未开始"})
 	if w.Code != 201 {
 		t.Fatalf("milestone=%d %s", w.Code, w.Body.String())
 	}
 	envelope(t, w, &m)
-	w = call(t, s, http.MethodPost, "/api/project/rename", admin, map[string]any{"projectName": p.ProjectName, "newProjectName": "改名后项目", "version": p.Version})
+	w = call(t, s, http.MethodPost, "/api/project/rename", admin, map[string]any{"successDate": "2026", "projectName": p.ProjectName, "newProjectName": "改名后项目", "version": p.Version})
 	if w.Code != 200 {
 		t.Fatalf("rename=%d %s", w.Code, w.Body.String())
 	}
@@ -118,11 +126,11 @@ func TestForeignKeyAndRenameTransactionRollback(t *testing.T) {
 	admin := loginToken(t, s, "admin", "admin123")
 	first := createProjectForTest(t, s, admin, "项目甲")
 	createProjectForTest(t, s, admin, "项目乙")
-	w := call(t, s, http.MethodPost, "/api/milestones", admin, Milestone{ProjectName: first.ProjectName, Name: "节点", PlannedDate: "2026-03-01", Status: "未开始"})
+	w := call(t, s, http.MethodPost, "/api/milestones", admin, Milestone{SuccessDate: "2026", ProjectName: first.ProjectName, Name: "节点", PlannedDate: "2026-03-01", Status: "未开始"})
 	if w.Code != 201 {
 		t.Fatal(w.Body.String())
 	}
-	w = call(t, s, http.MethodPost, "/api/project/rename", admin, map[string]any{"projectName": "项目甲", "newProjectName": "项目乙", "version": first.Version})
+	w = call(t, s, http.MethodPost, "/api/project/rename", admin, map[string]any{"successDate": "2026", "projectName": "项目甲", "newProjectName": "项目乙", "version": first.Version})
 	if w.Code != 409 {
 		t.Fatalf("duplicate rename=%d %s", w.Code, w.Body.String())
 	}
@@ -140,7 +148,7 @@ func TestCRUDAndOptimisticLock(t *testing.T) {
 	token := loginToken(t, s, "tianyu", "tianyu")
 	p := createProjectForTest(t, s, token, "CRUD 项目")
 	var m Milestone
-	w := call(t, s, http.MethodPost, "/api/milestones", token, Milestone{ProjectName: p.ProjectName, Name: "验收", PlannedDate: "2026-10-01", Status: "进行中", SortOrder: 1})
+	w := call(t, s, http.MethodPost, "/api/milestones", token, Milestone{SuccessDate: "2026", ProjectName: p.ProjectName, Name: "验收", PlannedDate: "2026-10-01", Status: "进行中", SortOrder: 1})
 	if w.Code != 201 {
 		t.Fatal(w.Body.String())
 	}
@@ -161,7 +169,7 @@ func TestCRUDAndOptimisticLock(t *testing.T) {
 		t.Fatalf("stale update=%d", w.Code)
 	}
 	var status StatusRecord
-	w = call(t, s, http.MethodPost, "/api/statuses", token, StatusRecord{ProjectName: p.ProjectName, RecordedAt: "2026-05-01T08:00:00Z", Stage: "执行中", RiskLevel: "中", NeedsAttention: true, CurrentSituation: "待协调", ActionTaken: "召开会议", ActionResult: "已确认"})
+	w = call(t, s, http.MethodPost, "/api/statuses", token, StatusRecord{SuccessDate: "2026", ProjectName: p.ProjectName, RecordedAt: "2026-05-01T08:00:00Z", Stage: "执行中", RiskLevel: "中", NeedsAttention: true, CurrentSituation: "待协调", ActionTaken: "召开会议", ActionResult: "已确认"})
 	if w.Code != 201 {
 		t.Fatal(w.Body.String())
 	}
@@ -172,7 +180,7 @@ func TestCRUDAndOptimisticLock(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 	var requirement Requirement
-	w = call(t, s, http.MethodPost, "/api/requirements", token, Requirement{ProjectName: p.ProjectName, TargetDate: "2026-09-01", MetricCode: "funding", TargetValue: 5000, TargetMode: "cumulative", Comparison: "gte"})
+	w = call(t, s, http.MethodPost, "/api/requirements", token, Requirement{SuccessDate: "2026", ProjectName: p.ProjectName, TargetDate: "2026-09-01", MetricCode: "funding", FundingSource: "national", TargetValue: 5000, TargetMode: "cumulative", Comparison: "gte"})
 	if w.Code != 201 {
 		t.Fatal(w.Body.String())
 	}
@@ -182,7 +190,7 @@ func TestCRUDAndOptimisticLock(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 	var actual Actual
-	w = call(t, s, http.MethodPost, "/api/actuals", token, Actual{ProjectName: p.ProjectName, OccurredDate: "2026-08-01", MetricCode: "funding", Value: 1000})
+	w = call(t, s, http.MethodPost, "/api/actuals", token, Actual{SuccessDate: "2026", ProjectName: p.ProjectName, OccurredDate: "2026-08-01", MetricCode: "funding", FundingSource: "national", Value: 1000})
 	if w.Code != 201 {
 		t.Fatal(w.Body.String())
 	}
@@ -205,14 +213,14 @@ func TestEvaluationDatesModesPrecisionAndCategories(t *testing.T) {
 	s := newTestServer(t)
 	token := loginToken(t, s, "admin", "admin123")
 	p := createProjectForTest(t, s, token, "计算项目")
-	requests := []Requirement{{ProjectName: p.ProjectName, TargetDate: "2026-03-31", MetricCode: "funding", TargetValue: 10001, TargetMode: "cumulative", Comparison: "gte"}, {ProjectName: p.ProjectName, TargetDate: "2026-06-30", MetricCode: "funding", TargetValue: 20003, TargetMode: "cumulative", Comparison: "gte"}, {ProjectName: p.ProjectName, TargetDate: "2026-03-31", MetricCode: "outcome", OutcomeCategory: "论文", TargetValue: 2, TargetMode: "period", Comparison: "gte"}, {ProjectName: p.ProjectName, TargetDate: "2026-06-30", MetricCode: "outcome", OutcomeCategory: "论文", TargetValue: 3, TargetMode: "period", Comparison: "gte"}, {ProjectName: p.ProjectName, TargetDate: "2026-06-30", MetricCode: "outcome", OutcomeCategory: "专利", TargetValue: 1, TargetMode: "cumulative", Comparison: "gte"}}
+	requests := []Requirement{{SuccessDate: "2026", ProjectName: p.ProjectName, TargetDate: "2026-03-31", MetricCode: "funding", FundingSource: "national", TargetValue: 10001, TargetMode: "cumulative", Comparison: "gte"}, {SuccessDate: "2026", ProjectName: p.ProjectName, TargetDate: "2026-06-30", MetricCode: "funding", FundingSource: "national", TargetValue: 20003, TargetMode: "cumulative", Comparison: "gte"}, {SuccessDate: "2026", ProjectName: p.ProjectName, TargetDate: "2026-03-31", MetricCode: "outcome", OutcomeCategory: "论文", TargetValue: 2, TargetMode: "period", Comparison: "gte"}, {SuccessDate: "2026", ProjectName: p.ProjectName, TargetDate: "2026-06-30", MetricCode: "outcome", OutcomeCategory: "论文", TargetValue: 3, TargetMode: "period", Comparison: "gte"}, {SuccessDate: "2026", ProjectName: p.ProjectName, TargetDate: "2026-06-30", MetricCode: "outcome", OutcomeCategory: "专利", TargetValue: 1, TargetMode: "cumulative", Comparison: "gte"}}
 	for _, x := range requests {
 		w := call(t, s, http.MethodPost, "/api/requirements", token, x)
 		if w.Code != 201 {
 			t.Fatalf("requirement=%d %s", w.Code, w.Body.String())
 		}
 	}
-	actuals := []Actual{{ProjectName: p.ProjectName, OccurredDate: "2026-03-31", MetricCode: "funding", Value: 10000}, {ProjectName: p.ProjectName, OccurredDate: "2026-06-30", MetricCode: "funding", Value: 10003}, {ProjectName: p.ProjectName, OccurredDate: "2026-04-01", MetricCode: "outcome", OutcomeCategory: "论文", Value: 4}, {ProjectName: p.ProjectName, OccurredDate: "2026-05-01", MetricCode: "outcome", OutcomeCategory: "专利", Value: 2}, {ProjectName: p.ProjectName, OccurredDate: "2026-05-02", MetricCode: "outcome", OutcomeCategory: "报告", Value: 1}}
+	actuals := []Actual{{SuccessDate: "2026", ProjectName: p.ProjectName, OccurredDate: "2026-03-31", MetricCode: "funding", FundingSource: "national", Value: 10000}, {SuccessDate: "2026", ProjectName: p.ProjectName, OccurredDate: "2026-06-30", MetricCode: "funding", FundingSource: "national", Value: 10003}, {SuccessDate: "2026", ProjectName: p.ProjectName, OccurredDate: "2026-04-01", MetricCode: "outcome", OutcomeCategory: "论文", Value: 4}, {SuccessDate: "2026", ProjectName: p.ProjectName, OccurredDate: "2026-05-01", MetricCode: "outcome", OutcomeCategory: "专利", Value: 2}, {SuccessDate: "2026", ProjectName: p.ProjectName, OccurredDate: "2026-05-02", MetricCode: "outcome", OutcomeCategory: "报告", Value: 1}}
 	for _, x := range actuals {
 		w := call(t, s, http.MethodPost, "/api/actuals", token, x)
 		if w.Code != 201 {
@@ -262,15 +270,15 @@ func TestValidationFilteringAndPermissions(t *testing.T) {
 	admin := loginToken(t, s, "admin", "admin123")
 	ordinary := loginToken(t, s, "yuquanqing", "yuquanqing")
 	p := createProjectForTest(t, s, admin, "筛选目标项目")
-	bad := call(t, s, http.MethodPost, "/api/actuals", admin, Actual{ProjectName: p.ProjectName, OccurredDate: "2026-01-01", MetricCode: "outcome", Value: 1})
+	bad := call(t, s, http.MethodPost, "/api/actuals", admin, Actual{SuccessDate: "2026", ProjectName: p.ProjectName, OccurredDate: "2026-01-01", MetricCode: "outcome", Value: 1})
 	if bad.Code != 400 {
 		t.Fatalf("outcome without category=%d", bad.Code)
 	}
-	bad = call(t, s, http.MethodPost, "/api/actuals", admin, Actual{ProjectName: p.ProjectName, OccurredDate: "2026-01-01", MetricCode: "funding", Value: -1})
+	bad = call(t, s, http.MethodPost, "/api/actuals", admin, Actual{SuccessDate: "2026", ProjectName: p.ProjectName, OccurredDate: "2026-01-01", MetricCode: "funding", FundingSource: "national", Value: -1})
 	if bad.Code != 400 {
 		t.Fatalf("negative funding=%d", bad.Code)
 	}
-	w := call(t, s, http.MethodPost, "/api/statuses", admin, StatusRecord{ProjectName: p.ProjectName, RecordedAt: "2026-01-02T00:00:00Z", Stage: "执行中", RiskLevel: "高", NeedsAttention: true})
+	w := call(t, s, http.MethodPost, "/api/statuses", admin, StatusRecord{SuccessDate: "2026", ProjectName: p.ProjectName, RecordedAt: "2026-01-02T00:00:00Z", Stage: "执行中", RiskLevel: "高", NeedsAttention: true})
 	if w.Code != 201 {
 		t.Fatal(w.Body.String())
 	}
@@ -311,5 +319,23 @@ func TestPasswordAndDisabledSession(t *testing.T) {
 	}
 	if w := call(t, s, http.MethodGet, "/api/dictionaries", ordinary, nil); w.Code != 401 {
 		t.Fatalf("disabled session=%d", w.Code)
+	}
+}
+
+func TestAuthenticationAndAuthorizationAreDistinct(t *testing.T) {
+	s := newTestServer(t)
+	for _, token := range []string{"", "expired-token"} {
+		if w := call(t, s, http.MethodDelete, "/api/project?projectName=missing", token, nil); w.Code != 401 {
+			t.Fatalf("expired admin operation = %d", w.Code)
+		}
+		for _, path := range []string{"/api/dictionaries", "/api/users", "/api/config"} {
+			if w := call(t, s, http.MethodGet, path, token, nil); w.Code != 401 {
+				t.Fatalf("unauthenticated %s = %d: %s", path, w.Code, w.Body.String())
+			}
+		}
+	}
+	ordinary := loginToken(t, s, "yuquanqing", "yuquanqing")
+	if w := call(t, s, http.MethodDelete, "/api/project?projectName=missing", ordinary, nil); w.Code != 403 {
+		t.Fatalf("authenticated non-admin = %d: %s", w.Code, w.Body.String())
 	}
 }

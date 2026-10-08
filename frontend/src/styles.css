@@ -31,3 +31,39 @@
 .profile-form .muted{grid-column:1/-1;margin:0 0 8px}
 @media(max-width:720px){.topbar{height:54px}.page-shell{padding-top:17px}.page-heading h1,.detail-title h1{font-size:24px}.account-trigger>span:not(.avatar),.account-chevron{display:none}.profile-form{grid-template-columns:1fr;padding:18px}.profile-form label:last-of-type{grid-column:auto}.management-summary{align-items:flex-start;padding:18px}.progress-summary{padding:18px}.progress-grid{grid-template-columns:1fr}.progress-grid article,.progress-grid article:first-child,.progress-grid article:last-child{padding:14px 0;border-right:0;border-bottom:1px solid #e5ebec}.progress-grid article:last-child{border-bottom:0}.overview-columns>section{padding:17px}}
 @media(max-width:440px){.filter-primary,.filter-grid{grid-template-columns:1fr}.filter-primary .search,.filter-actions{grid-column:auto}.filter-primary .secondary{grid-column:auto}.page-heading{display:block}.page-heading .command{margin-top:14px}.detail-commands{flex-wrap:wrap}.detail-commands label{flex:1}.metric-card dl{grid-template-columns:1fr}.project-card dl{grid-template-columns:1fr 1fr}.project-card dl div:first-child{grid-column:1/-1;margin-bottom:8px}}
+
+.export-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:14px 0}.export-toolbar>span{margin-right:auto}.export-toolbar input,.desktop-ledger input[type=checkbox],.mobile-project-select input{width:18px;height:18px;cursor:pointer}.mobile-project-select{display:inline-flex;align-items:center;gap:8px;margin-bottom:12px}.project-card>button.text-action{float:right}
+
+/* The ledger keeps controls visible while its rows scroll independently. */
+.page-shell:has(.ledger-surface){height:calc(100dvh - 56px);min-height:0;display:flex;flex-direction:column;overflow:hidden;padding-top:12px;padding-bottom:8px}
+.page-shell:has(.ledger-surface) .page-heading{margin-bottom:10px}
+.page-shell:has(.ledger-surface) .filter-panel{margin-bottom:6px}
+.page-shell:has(.ledger-surface) .page-heading,.page-shell:has(.ledger-surface) .filter-panel,.page-shell:has(.ledger-surface) .export-toolbar{flex:none}
+.page-shell:has(.ledger-surface) .ledger-surface{flex:1;min-height:0;display:flex;flex-direction:column}
+.ledger-surface .desktop-ledger{flex:1;min-height:0;overflow:auto;scrollbar-width:thin}
+.ledger-surface .desktop-ledger table{table-layout:fixed;min-width:0}
+.ledger-surface .desktop-ledger th,.ledger-surface .desktop-ledger td{height:58px;max-height:58px;padding:7px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ledger-surface .desktop-ledger th{height:40px;max-height:40px}
+.ledger-surface .desktop-ledger th{position:sticky;overflow:hidden}
+.ledger-resize-handle{position:absolute;top:0;right:0;z-index:2;width:10px;height:100%;cursor:col-resize;touch-action:none}
+.ledger-resize-handle::after{content:"";position:absolute;top:7px;bottom:7px;left:4px;width:2px;background:#c8d7d8}
+.ledger-resize-handle:hover::after,.ledger-resize-handle:focus-visible::after{background:#16877a;width:3px}
+.ledger-resize-handle:focus-visible{outline:2px solid #16877a;outline-offset:-2px}
+body.ledger-resizing,body.ledger-resizing *{cursor:col-resize!important;user-select:none!important}
+.ledger-surface .desktop-ledger .project-cell{min-width:0;max-width:none}
+.ledger-surface .desktop-ledger td strong,.ledger-surface .desktop-ledger td small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:18px;margin:0}
+.ledger-surface .desktop-ledger td strong{font-size:13px}.ledger-surface .desktop-ledger td small{font-size:11px}
+.ledger-surface .desktop-ledger .mini-progress{margin:0 0 5px;width:76px}
+.ledger-surface .desktop-ledger .ledger-rate{display:block;overflow:hidden;text-overflow:ellipsis}
+.ledger-loading-more{padding:10px;text-align:center;color:#718085;font-size:12px}
+.ledger-filter-grid{display:flex;align-items:end;flex-wrap:nowrap;gap:8px;padding:9px 10px;border-top:0;background:#fff}
+.ledger-filter-grid>label{min-width:0;flex:1 1 130px}.ledger-filter-grid>.search{flex:1.5 1 210px}
+.ledger-filter-grid label span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ledger-filter-grid input,.ledger-filter-grid select{height:36px;padding:6px 9px}
+.ledger-filter-grid .filter-actions{flex:0 0 auto;display:flex;align-items:center;justify-content:flex-end;gap:6px;white-space:nowrap}
+.ledger-filter-grid .filter-actions select{width:136px;flex:0 0 136px}
+.ledger-filter-grid .filter-actions button{height:36px;padding:6px 10px}
+.ledger-filter-grid.expanded{flex-wrap:wrap}.ledger-filter-grid.expanded>label{flex:1 1 160px}.ledger-filter-grid.expanded .filter-actions{margin-left:auto}
+@media(max-width:1320px){.ledger-filter-grid:not(.expanded) .filter-priority-4,.ledger-filter-grid:not(.expanded) .filter-priority-3{display:none}}
+@media(max-width:960px){.ledger-filter-grid:not(.expanded) .filter-priority-2,.ledger-filter-grid:not(.expanded) .filter-priority-1{display:none}}
+@media(max-width:720px){.page-shell:has(.ledger-surface){height:calc(100dvh - 54px)}.ledger-surface .desktop-ledger{display:block}.ledger-surface>.mobile-projects{display:none}.ledger-filter-grid:not(.expanded){flex-wrap:wrap}.ledger-filter-grid:not(.expanded) .filter-priority-0{display:none}.ledger-filter-grid .search{flex:1 1 100%}.ledger-filter-grid .filter-actions{width:100%;justify-content:flex-start}.ledger-filter-grid .filter-actions button{padding:6px 5px;font-size:11px}.ledger-filter-grid .filter-actions select{width:88px;flex-basis:88px;font-size:11px;padding-left:4px;padding-right:2px}.ledger-filter-grid.expanded{max-height:42dvh;overflow:auto}.export-toolbar{gap:6px;padding:8px 0}.export-toolbar>span{width:100%;margin:0}.export-toolbar button{font-size:11px;padding:5px}}

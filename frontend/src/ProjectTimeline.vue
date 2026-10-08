@@ -38,7 +38,7 @@ const cycleText = computed(() => {
     </div>
     <div class="cycle-summary">
       <strong>{{ asOf < today ? '可确认完成' : '已完成' }} {{ summary.completed }} / {{ summary.total }} 个有效里程碑</strong>
-      <span v-if="summary.rate != null">{{ summary.weighted ? '按权重完成' : '按节点数完成' }} {{ (summary.rate * 100).toFixed(0) }}%</span>
+      <span v-if="summary.rate != null">按节点数完成 {{ (summary.rate * 100).toFixed(0) }}%</span>
       <span>截至统计日期计划到期 {{ summary.due }} 个</span>
     </div>
     <template v-if="period">

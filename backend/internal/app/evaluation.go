@@ -2,53 +2,59 @@ package app
 
 import (
 	"database/sql"
+	"github.com/shopspring/decimal"
 	"net/http"
 	"sort"
 	"time"
 )
 
-type metricKey struct{ Code, Category string }
+type metricKey struct{ Code, Category, FundingSource string }
 
-func (s *Server) calculate(projectName, asOf string) ([]Evaluation, error) {
+func (s *Server) calculate(projectName, asOf string, dates ...string) ([]Evaluation, error) {
 	if !validDate(asOf, true) {
 		return nil, &validationError{"统计日期格式必须为 YYYY-MM-DD"}
 	}
-	if _, e := s.getProject(projectName); e != nil {
+	if _, e := s.getProject(projectName, dates...); e != nil {
 		return nil, e
 	}
-	reqs, e := s.fetchRequirements(projectName)
+	reqs, e := s.fetchRequirements(projectName, dates...)
 	if e != nil {
 		return nil, e
 	}
-	actuals, e := s.fetchActuals(projectName)
+	actuals, e := s.fetchActuals(projectName, dates...)
 	if e != nil {
 		return nil, e
 	}
+	return calculateRecords(reqs, actuals, asOf), nil
+}
+
+func calculateRecords(reqs []Requirement, actuals []Actual, asOf string) []Evaluation {
 	reqGroups := map[metricKey][]Requirement{}
-	actualSums := map[metricKey]int64{}
+	actualSums := map[metricKey]decimal.Decimal{}
 	keys := map[metricKey]bool{}
 	for _, r := range reqs {
 		if r.TargetDate <= asOf {
-			k := metricKey{r.MetricCode, r.OutcomeCategory}
+			k := metricKey{r.MetricCode, r.OutcomeCategory, r.FundingSource}
 			reqGroups[k] = append(reqGroups[k], r)
 			keys[k] = true
 		}
 	}
 	for _, a := range actuals {
 		if a.OccurredDate <= asOf {
-			k := metricKey{a.MetricCode, a.OutcomeCategory}
-			actualSums[k] += a.Value
+			k := metricKey{a.MetricCode, a.OutcomeCategory, a.FundingSource}
+			actualSums[k] = actualSums[k].Add(decimal.NewFromFloat(a.Value))
 			keys[k] = true
 		}
 	}
 	out := make([]Evaluation, 0, len(keys))
 	for k := range keys {
-		ev := Evaluation{MetricCode: k.Code, OutcomeCategory: k.Category, ActualValue: actualSums[k]}
+		actual, _ := actualSums[k].Float64()
+		ev := Evaluation{MetricCode: k.Code, OutcomeCategory: k.Category, FundingSource: k.FundingSource, ActualValue: actual}
 		group := reqGroups[k]
 		if len(group) > 0 {
 			sort.SliceStable(group, func(i, j int) bool { return group[i].TargetDate < group[j].TargetDate })
 			var cumulative *Requirement
-			var periodSum int64
+			periodSum := decimal.Zero
 			var periodDate string
 			var periodComparison string
 			for i := range group {
@@ -57,31 +63,40 @@ func (s *Server) calculate(projectName, asOf string) ([]Evaluation, error) {
 					copy := r
 					cumulative = &copy
 				} else {
-					periodSum += r.TargetValue
+					periodSum = periodSum.Add(decimal.NewFromFloat(r.TargetValue))
 					periodDate = r.TargetDate
 					periodComparison = r.Comparison
 				}
 			}
-			var required int64
+			var required float64
+			requiredDecimal := periodSum
 			if cumulative != nil {
 				required = cumulative.TargetValue
+				requiredDecimal = decimal.NewFromFloat(required)
 				ev.TargetDate = cumulative.TargetDate
 				ev.CalculationStrategy = "LATEST_CUMULATIVE_TARGET"
 				ev.Comparison = cumulative.Comparison
 			} else {
-				required = periodSum
+				required, _ = periodSum.Float64()
 				ev.TargetDate = periodDate
 				ev.CalculationStrategy = "SUM_PERIOD_TARGETS"
 				ev.Comparison = periodComparison
 			}
 			ev.RequiredValue = &required
-			diff := ev.ActualValue - required
+			diff, _ := actualSums[k].Sub(requiredDecimal).Float64()
 			ev.Difference = &diff
 			if required > 0 {
 				rate := float64(ev.ActualValue) / float64(required)
 				ev.CompletionRate = &rate
 			}
-			met := compare(ev.ActualValue, required, ev.Comparison)
+			cmp := actualSums[k].Cmp(requiredDecimal)
+			met := cmp >= 0
+			if ev.Comparison == "lte" {
+				met = cmp <= 0
+			}
+			if ev.Comparison == "eq" {
+				met = cmp == 0
+			}
 			ev.Met = &met
 		}
 		out = append(out, ev)
@@ -90,11 +105,14 @@ func (s *Server) calculate(projectName, asOf string) ([]Evaluation, error) {
 		if out[i].MetricCode != out[j].MetricCode {
 			return out[i].MetricCode == "funding"
 		}
+		if out[i].FundingSource != out[j].FundingSource {
+			return out[i].FundingSource < out[j].FundingSource
+		}
 		return out[i].OutcomeCategory < out[j].OutcomeCategory
 	})
-	return out, nil
+	return out
 }
-func compare(actual, target int64, op string) bool {
+func compare(actual, target float64, op string) bool {
 	switch op {
 	case "lte":
 		return actual <= target
@@ -121,7 +139,7 @@ func (s *Server) evaluations(w http.ResponseWriter, r *http.Request) {
 	if asOf == "" {
 		asOf = time.Now().Format("2006-01-02")
 	}
-	xs, e := s.calculate(name, asOf)
+	xs, e := s.calculate(name, asOf, requestProjectDate(r))
 	if e != nil {
 		if _, ok := e.(*validationError); ok {
 			badRequest(w, e.Error())
