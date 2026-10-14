@@ -8,11 +8,11 @@ import (
 func TestLedgerFilterOptionsAndMatching(t *testing.T) {
 	s := newTestServer(t)
 	token := loginToken(t, s, "admin", "admin123")
-	first := Project{SuccessDate: "2026", ProjectName: "台账甲", ProjectYear: 2026, Type: "表内类型", ProjectClassification: "研发类", SupervisingUnit: "科技部", Source: "专项甲", ProjectStatus: "已验收", ResponsibleDepartment: "研发部", Owner: "负责人甲"}
-	second := Project{SuccessDate: "2026", ProjectName: "台账乙", ProjectYear: 2025, Type: "另一类型", ProjectStatus: "执行中", Archived: true}
+	first := Project{SuccessDate: "2026-01-01", AcceptanceDate: "2026-01-02", ProjectName: "台账甲", ProjectYear: 2026, Type: "表内类型", ProjectClassification: "研发类", SupervisingUnit: "科技部", Source: "专项甲", ProjectStatus: "已验收", ResponsibleDepartment: "研发部", Owner: "负责人甲"}
+	second := Project{SuccessDate: "2026-01-01", ProjectName: "台账乙", ProjectYear: 2025, Type: "另一类型", ProjectStatus: "执行中", Archived: true}
 	envelope(t, call(t, s, "POST", "/api/projects", token, first), nil)
 	envelope(t, call(t, s, "POST", "/api/projects", token, second), nil)
-	envelope(t, call(t, s, "POST", "/api/statuses", token, StatusRecord{SuccessDate: "2026", ProjectName: first.ProjectName, RecordedAt: "2026-01-01T00:00:00+08:00", Stage: "动态中的阶段", RiskLevel: "无风险", CurrentSituation: "测试"}), nil)
+	envelope(t, call(t, s, "POST", "/api/statuses", token, StatusRecord{SuccessDate: "2026-01-01", ProjectName: first.ProjectName, RecordedAt: "2026-01-01T00:00:00+08:00", Stage: "动态中的阶段", RiskLevel: "无风险", CurrentSituation: "测试"}), nil)
 	var options map[string][]string
 	envelope(t, call(t, s, "GET", "/api/projects/filter-options", token, nil), &options)
 	if len(options["projectType"]) != 2 || len(options["projectStatus"]) != 2 || strings.Contains(strings.Join(options["projectStatus"], ","), "动态中的阶段") {

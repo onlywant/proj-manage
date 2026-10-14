@@ -5,6 +5,14 @@ import { daysBetween, milestoneState, milestoneSummary, projectPeriod } from './
 const today = '2026-09-22'
 const node = (overrides = {}) => ({ id: 1, projectName: '测试项目', name: '中期检查', plannedDate: '2026-09-20', status: '未开始', sortOrder: 1, ...overrides })
 
+test('automatically established nodes without plans are not overdue', () => {
+  const missing = node({ plannedDate: '' })
+  assert.equal(milestoneState(missing, today, today), '计划待补充')
+  const summary = milestoneSummary([missing], today, today)
+  assert.equal(summary.delayed.length, 0)
+  assert.equal(summary.due, 0)
+})
+
 test('elapsed time alone does not make future nodes overdue', () => {
   const summary = milestoneSummary([node({ plannedDate: '2026-10-01' })], today, today)
   assert.equal(summary.delayed.length, 0)

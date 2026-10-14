@@ -10,11 +10,32 @@ type User struct {
 }
 
 type Dictionary struct {
+	ImportRoles       []string `json:"importRoles"`
+	DeletePolicy      string   `json:"deletePolicy"`
 	MilestoneStatuses []string `json:"milestoneStatuses"`
 	OutcomeCategories []string `json:"outcomeCategories"`
 }
 
 type Project struct {
+	SerialNo            string     `json:"serialNo"`
+	MatchingUnit        string     `json:"matchingUnit"`
+	Notes               string     `json:"notes"`
+	ReportingDate       string     `json:"reportingDate"`
+	DecisionDate        string     `json:"decisionDate"`
+	ConfidentialityDate string     `json:"confidentialityDate"`
+	EstablishmentDate   string     `json:"establishmentDate"`
+	StartDate           string     `json:"startDate"`
+	PlannedMidtermDate  string     `json:"plannedMidtermDate"`
+	ActualMidtermDate   string     `json:"actualMidtermDate"`
+	ActualEndDate       string     `json:"actualEndDate"`
+	ChokePoint          string     `json:"chokePoint"`
+	BroadImpact         string     `json:"broadImpact"`
+	Tags                []Tag      `json:"tags,omitempty"`
+	Stop                *StopEvent `json:"stop,omitempty"`
+	StateEvidence       string     `json:"stateEvidence"`
+
+	ID                        string `json:"projectId"`
+	ManagerID                 string `json:"managerId"`
 	ProjectName               string `json:"projectName"`
 	ProjectNo                 string `json:"projectNo"`
 	Region                    string `json:"region"`
@@ -83,6 +104,80 @@ type Milestone struct {
 	Version              int64  `json:"version"`
 }
 
+type PlanTemplate struct {
+	ID          int64              `json:"id"`
+	Name        string             `json:"name"`
+	ProjectType string             `json:"projectType"`
+	Description string             `json:"description"`
+	Version     int64              `json:"version"`
+	CreatedBy   string             `json:"createdBy"`
+	CreatedAt   string             `json:"createdAt"`
+	UpdatedBy   string             `json:"updatedBy"`
+	UpdatedAt   string             `json:"updatedAt"`
+	Nodes       []PlanTemplateNode `json:"nodes,omitempty"`
+}
+
+type PlanTemplateNode struct {
+	ID          int64  `json:"id"`
+	TemplateID  int64  `json:"templateId"`
+	Phase       string `json:"phase"`
+	Name        string `json:"name"`
+	SortOrder   int    `json:"sortOrder"`
+	Description string `json:"description"`
+}
+
+type ProjectPlan struct {
+	InitializationRequired bool              `json:"initializationRequired"`
+	ID                     int64             `json:"id"`
+	ProjectID              string            `json:"projectId"`
+	TemplateID             *int64            `json:"templateId,omitempty"`
+	TemplateName           string            `json:"templateName"`
+	Nodes                  []PlanNode        `json:"nodes"`
+	Workflow               *StandardWorkflow `json:"workflow,omitempty"`
+}
+
+type PlanNode struct {
+	FollowupID         int64        `json:"followupId,omitempty"`
+	ID                 int64        `json:"id"`
+	PlanID             int64        `json:"planId"`
+	Phase              string       `json:"phase"`
+	Name               string       `json:"name"`
+	SortOrder          int          `json:"sortOrder"`
+	PlannedEndDate     string       `json:"plannedEndDate"`
+	ActualStartDate    string       `json:"actualStartDate"`
+	ActualEndDate      string       `json:"actualEndDate"`
+	Status             string       `json:"status"`
+	CompletionResult   string       `json:"completionResult"`
+	CompletionEvidence string       `json:"completionEvidence"`
+	BlockedReason      string       `json:"blockedReason"`
+	CancelledReason    string       `json:"cancelledReason"`
+	Version            int64        `json:"version"`
+	Actions            []PlanAction `json:"actions,omitempty"`
+	StandardCode       string       `json:"standardCode,omitempty"`
+	EventReason        string       `json:"eventReason,omitempty"`
+	Skipped            bool         `json:"-"`
+	ApplicationResult  string       `json:"applicationResult,omitempty"`
+	ExecutionChoice    string       `json:"executionChoice,omitempty"`
+}
+
+type PlanAction struct {
+	ID             int64  `json:"id"`
+	NodeID         int64  `json:"nodeId"`
+	Name           string `json:"name"`
+	PlannedEndDate string `json:"plannedEndDate"`
+	ActualEndDate  string `json:"actualEndDate"`
+	Status         string `json:"status"`
+	Result         string `json:"result"`
+	NextPlan       string `json:"nextPlan"`
+	Reference      string `json:"reference"`
+	Version        int64  `json:"version"`
+	CreatedBy      string `json:"createdBy"`
+	CreatedAt      string `json:"createdAt"`
+	UpdatedBy      string `json:"updatedBy"`
+	UpdatedAt      string `json:"updatedAt"`
+	Standard       bool   `json:"standard,omitempty"`
+}
+
 type MetricDefinition struct {
 	Code               string `json:"code"`
 	Name               string `json:"name"`
@@ -94,6 +189,8 @@ type MetricDefinition struct {
 }
 
 type Requirement struct {
+	OutcomeName         string  `json:"outcomeName"`
+	Unit                string  `json:"unit"`
 	SuccessDate         string  `json:"successDate"`
 	FundingSource       string  `json:"fundingSource"`
 	ID                  int64   `json:"id"`
@@ -115,6 +212,8 @@ type Requirement struct {
 }
 
 type Actual struct {
+	OutcomeName     string  `json:"outcomeName"`
+	Unit            string  `json:"unit"`
 	SuccessDate     string  `json:"successDate"`
 	FundingSource   string  `json:"fundingSource"`
 	ID              int64   `json:"id"`
@@ -134,6 +233,7 @@ type Actual struct {
 }
 
 type StatusRecord struct {
+	RiskClosedDate   string `json:"riskClosedDate"`
 	SuccessDate      string `json:"successDate"`
 	ID               int64  `json:"id"`
 	ProjectName      string `json:"projectName"`
@@ -154,6 +254,9 @@ type StatusRecord struct {
 }
 
 type Evaluation struct {
+	OutcomeName         string   `json:"outcomeName"`
+	Unit                string   `json:"unit"`
+	HasActual           bool     `json:"hasActual"`
 	FundingSource       string   `json:"fundingSource"`
 	MetricCode          string   `json:"metricCode"`
 	OutcomeCategory     string   `json:"outcomeCategory,omitempty"`
@@ -168,13 +271,18 @@ type Evaluation struct {
 }
 
 type ProjectDetail struct {
-	Funding      []FundingSummary `json:"funding"`
-	Project      Project          `json:"project"`
-	Milestones   []Milestone      `json:"milestones"`
-	Requirements []Requirement    `json:"requirements"`
-	Actuals      []Actual         `json:"actuals"`
-	Statuses     []StatusRecord   `json:"statuses"`
-	Evaluation   []Evaluation     `json:"evaluation"`
-	Health       HealthAssessment `json:"health"`
-	AsOfDate     string           `json:"asOfDate"`
+	WorkflowInitializationRequired bool             `json:"workflowInitializationRequired"`
+	DetailRecords                  []DetailRecord   `json:"detailRecords"`
+	FundingEntries                 []FundingEntry   `json:"fundingEntries"`
+	Stops                          []StopEvent      `json:"stops"`
+	Tags                           []Tag            `json:"tags"`
+	Funding                        []FundingSummary `json:"funding"`
+	Project                        Project          `json:"project"`
+	Milestones                     []Milestone      `json:"milestones"`
+	Requirements                   []Requirement    `json:"requirements"`
+	Actuals                        []Actual         `json:"actuals"`
+	Statuses                       []StatusRecord   `json:"statuses"`
+	Evaluation                     []Evaluation     `json:"evaluation"`
+	Health                         HealthAssessment `json:"health"`
+	AsOfDate                       string           `json:"asOfDate"`
 }

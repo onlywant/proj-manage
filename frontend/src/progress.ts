@@ -18,6 +18,7 @@ export function milestoneState(item: Milestone, asOf: string, today: string): st
   }
   if (item.status === '已取消') return '已取消'
   if (item.status === '已完成' && (!item.actualCompletionDate || item.actualCompletionDate <= asOf)) return '已完成'
+	if (!item.plannedDate) return '计划待补充'
   if (item.plannedDate < asOf) return asOf > today ? '届时到期' : '已延期'
   return item.status === '已完成' ? '未开始' : item.status
 }
@@ -29,7 +30,7 @@ export function milestoneSummary(items: Milestone[], asOf: string, today: string
     completed: completed.length,
     total: active.length,
     rate: active.length && asOf >= today ? completed.length / active.length : undefined,
-    due: active.filter(item => item.plannedDate <= asOf).length,
+    due: active.filter(item => item.plannedDate && item.plannedDate <= asOf).length,
     delayed: asOf === today ? active.filter(item => milestoneState(item, asOf, today) === '已延期') : [],
   }
 }

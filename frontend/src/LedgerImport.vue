@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { api } from './api'
 const emit = defineEmits<{ imported: [] }>()
-const open = ref(false), busy = ref(false), replaceAll = ref(false), message = ref('')
+const open = ref(false), busy = ref(false), message = ref('')
 const rows = ref<Awaited<ReturnType<typeof api.previewImport>>>([])
 const errors = computed(() => rows.value.reduce((n, r) => n + r.errors.length, 0))
 const existing = computed(() => rows.value.filter(r => r.exists).length)
@@ -14,17 +14,17 @@ async function downloadTemplate() {
 async function preview(e: Event) {
   const file = (e.target as HTMLInputElement).files?.[0]
   if (!file) return
-  filename.value = file.name; rows.value = []; replaceAll.value = false
+  filename.value = file.name; rows.value = []
   ;(e.target as HTMLInputElement).value = ''
   if (!/\.xlsx$/i.test(file.name) || file.size > 12 * 1024 * 1024) { message.value = '请选择不超过 12MB 的 .xlsx 文件'; return }
   busy.value = true; message.value = ''; rows.value = []
   try { rows.value = await api.previewImport(file) } catch (e) { message.value = e instanceof Error ? e.message : '读取失败' } finally { busy.value = false }
 }
 async function commit() {
-  if (busy.value || !rows.value.length || errors.value || (existing.value && !replaceAll.value)) return
-  if (replaceAll.value && !window.confirm('以此台账重新初始化全部项目？现有项目及里程碑、要求、实际、状态和审计记录将被清空，且不能通过系统恢复。')) return
+  if (busy.value || !rows.value.length || errors.value || existing.value) return
+
   busy.value = true; message.value = ''
-  try { const result = await api.commitImport(rows.value.map(r => r.project), replaceAll.value); message.value = `已导入 ${result.imported} 个项目`; rows.value = []; emit('imported') } catch (e) { message.value = e instanceof Error ? e.message : '导入失败' } finally { busy.value = false }
+  try { const result = await api.commitImport(rows.value.map(r => r.project), false, rows.value.map(r => r.milestones)); message.value = `已导入 ${result.imported} 个项目`; rows.value = []; emit('imported') } catch (e) { message.value = e instanceof Error ? e.message : '导入失败' } finally { busy.value = false }
 }
 </script>
 
@@ -34,20 +34,20 @@ async function commit() {
     <section class="modal import-panel" role="dialog" aria-modal="true" aria-labelledby="import-title">
       <header><div><h2 id="import-title">表格导入台账</h2><p>上传 Excel → 检查数据 → 确认导入</p></div><button :disabled="busy" aria-label="关闭导入" @click="open = false">×</button></header>
     <div class="import-body">
-      <p>支持政府项目汇总表或下方模板，读取第一个工作表。金额单位为万元，最多 5000 个项目。项目名称＋申报成功日期为唯一标识；日期按表中原值保留（年份或完整日期），不从其他日期推断。</p>
+      <p>金额单位：万元 · 日期：YYYY-MM-DD · 最多 5000 个项目</p>
       <button :disabled="busy" @click="downloadTemplate">下载导入模板</button>
       <input type="file" accept=".xlsx" :disabled="busy" @change="preview">
       <p v-if="filename">当前文件：{{ filename }}</p>
       <p role="status">{{ busy ? '正在处理…' : message }}</p>
       <template v-if="rows.length">
         <p>共 {{ rows.length }} 行 · {{ errors }} 个错误 · {{ existing }} 个项目已存在。警告保留原值，请核实后导入。</p>
-        <p v-if="errors" class="error">请修改原表中的错误后重新上传；同名不同申报成功日期允许导入，同名同申报成功日期不能重复导入。</p>
-        <p v-if="existing && !replaceAll" class="error">已有同名同申报成功日期项目不能重复新增，请移除重复行或明确选择重新初始化。</p>
-        <div class="preview"><table><thead><tr><th>Excel 行号</th><th>项目名称</th><th>申报成功日期</th><th>我司国拨（万元）</th><th>我司自筹（万元）</th><th>我司国网配套（万元）</th><th>检查结果</th></tr></thead><tbody><tr v-for="r in rows" :key="r.row"><td>{{ r.row }}</td><td>{{ r.project.projectName }}</td><td>{{ r.project.successDate || '未填写' }}</td><td>{{ r.project.companyNationalFunding || '未填写' }}</td><td>{{ r.project.companySelfFunding || '未填写' }}</td><td>{{ r.project.companyMatchingFunding || '未填写' }}</td><td><div v-for="e in r.errors" :key="e" class="error">{{ e }}</div><div v-for="warning in r.warnings" :key="warning">{{ warning }}</div><span v-if="r.exists">系统中已存在</span><span v-if="!r.errors.length && !r.warnings.length && !r.exists">通过</span></td></tr></tbody></table></div>
-        <label><input v-model="replaceAll" type="checkbox" :disabled="busy">重新初始化全部项目（清空旧业务数据）</label>
+        <p v-if="errors" class="error">请修改原表中的错误后重新上传；项目名称必须唯一，申报成功日期可空；重名或错误阻止整批写入。</p>
+        <p v-if="existing" class="error">与已有项目重名，不能覆盖。请修改原表后重新预检。</p>
+        <div class="preview"><table><thead><tr><th>Excel 行号</th><th>项目名称</th><th>申报成功日期</th><th>我司国拨（万元）</th><th>我司自筹（万元）</th><th>我司国网配套（万元）</th><th>中期计划</th><th>中期实际</th><th>结题计划</th><th>结题实际</th><th>验收实际</th><th>检查结果</th></tr></thead><tbody><tr v-for="r in rows" :key="r.row"><td>{{ r.row }}</td><td>{{ r.project.projectName }}</td><td>{{ r.project.successDate || '未填写' }}</td><td>{{ r.project.companyNationalFunding || '未填写' }}</td><td>{{ r.project.companySelfFunding || '未填写' }}</td><td>{{ r.project.companyMatchingFunding || '未填写' }}</td><td>{{ r.milestones.find(m => m.name === '中期')?.plannedDate || '未填写' }}</td><td>{{ r.milestones.find(m => m.name === '中期')?.actualCompletionDate || '未填写' }}</td><td>{{ r.milestones.find(m => m.name === '结题')?.plannedDate || '未填写' }}</td><td>{{ r.milestones.find(m => m.name === '结题')?.actualCompletionDate || '未填写' }}</td><td>{{ r.milestones.find(m => m.name === '验收')?.actualCompletionDate || '未填写' }}</td><td><div v-for="e in r.errors" :key="e" class="error">{{ e }}</div><div v-for="warning in r.warnings" :key="warning">{{ warning }}</div><span v-if="r.exists">系统中已存在</span><span v-if="!r.errors.length && !r.warnings.length && !r.exists">通过</span></td></tr></tbody></table></div>
+
       </template>
     </div>
-    <footer class="modal-actions"><button :disabled="busy" @click="open = false">关闭</button><button v-if="rows.length" class="primary" :disabled="busy || errors > 0 || (existing > 0 && !replaceAll)" @click="commit">确认导入 {{ rows.length }} 个项目</button></footer>
+    <footer class="modal-actions"><button :disabled="busy" @click="open = false">关闭</button><button v-if="rows.length" class="primary" :disabled="busy || errors > 0 || existing > 0" @click="commit">确认导入 {{ rows.length }} 个项目</button></footer>
   </section></div></Teleport>
 </template>
 

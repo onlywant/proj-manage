@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,11 +34,25 @@ func New(path, frontend string) (*Server, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path)
+	databasePath, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
+	databasePath = filepath.ToSlash(databasePath)
+	if !strings.HasPrefix(databasePath, "/") {
+		databasePath = "/" + databasePath
+	}
+	dsn := url.URL{Scheme: "file", Path: databasePath}
+	pragmas := url.Values{"_pragma": {"foreign_keys(1)", "busy_timeout(5000)"}}
+	dsn.RawQuery = pragmas.Encode()
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	// SQLite WAL supports concurrent readers; keep a small pool so nested reads
+	// and multiple browser sessions do not wait on a single shared connection.
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
 	s := &Server{db: db, frontend: frontend, mux: http.NewServeMux(), sessions: map[string]User{}}
 	if err = s.init(); err != nil {
 		db.Close()
@@ -52,44 +68,39 @@ func (s *Server) init() error {
 		return err
 	}
 	var legacy int
-	_ = s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='projects' AND sql LIKE '%payload%'").Scan(&legacy)
-	if legacy > 0 {
-		// The new data model intentionally has no legacy-data compatibility contract.
-		if _, err := s.db.Exec(`DROP TABLE IF EXISTS histories; DROP TABLE IF EXISTS audit_logs; DROP TABLE IF EXISTS import_batches; DROP TABLE IF EXISTS projects;`); err != nil {
-			return err
-		}
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name='payload'").Scan(&legacy); err != nil {
+		return err
 	}
-	// Version 2 deliberately starts a new ledger; no historical business migration.
+	if legacy > 0 {
+		return fmt.Errorf("检测到旧版项目数据库（payload 结构），已停止初始化并保留现有数据；请先独立备份并执行迁移，或使用新的数据库路径")
+	}
 	var old int
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name='total_funding_cents'").Scan(&old); err != nil {
 		return err
 	}
 	if old > 0 {
-		if _, err := s.db.Exec(`BEGIN; DROP TABLE IF EXISTS project_requirements; DROP TABLE IF EXISTS project_actuals; DROP TABLE IF EXISTS project_milestones; DROP TABLE IF EXISTS project_status_records; DROP TABLE IF EXISTS metric_definitions; DROP TABLE IF EXISTS audit_logs; DROP TABLE IF EXISTS projects; DROP TABLE IF EXISTS schema_versions; COMMIT;`); err != nil {
-			return err
-		}
-		log.Print("ledger v2: old business data cleared; users and configuration retained")
+		return fmt.Errorf("检测到旧版项目数据库（total_funding_cents 结构），已停止初始化并保留现有数据；请先独立备份并执行迁移，或使用新的数据库路径")
 	}
 	schema := `
 CREATE TABLE IF NOT EXISTS schema_versions(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','user')), status TEXT NOT NULL CHECK(status IN ('启用','停用')));
 CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projects(
-project_classification TEXT NOT NULL DEFAULT '',wbs TEXT NOT NULL DEFAULT '',application_date TEXT NOT NULL DEFAULT '',acceptance_date TEXT NOT NULL DEFAULT '',project_status TEXT NOT NULL DEFAULT '',lead_unit TEXT NOT NULL DEFAULT '',principal_investigator TEXT NOT NULL DEFAULT '',topic_lead_unit TEXT NOT NULL DEFAULT '',topic_leader TEXT NOT NULL DEFAULT '',undertaking_company TEXT NOT NULL DEFAULT '',technical_direction TEXT NOT NULL DEFAULT '',introduction TEXT NOT NULL DEFAULT '',research_content TEXT NOT NULL DEFAULT '',management_agency TEXT NOT NULL DEFAULT '',national_funding TEXT NOT NULL DEFAULT '',self_funding TEXT NOT NULL DEFAULT '',matching_funding TEXT NOT NULL DEFAULT '',company_national_funding TEXT NOT NULL DEFAULT '',company_self_funding TEXT NOT NULL DEFAULT '',company_matching_funding TEXT NOT NULL DEFAULT '',has_matching TEXT NOT NULL DEFAULT '',health_status TEXT NOT NULL DEFAULT '',health_reason TEXT NOT NULL DEFAULT '',
+project_id TEXT NOT NULL DEFAULT '',manager_id TEXT NOT NULL DEFAULT '',project_classification TEXT NOT NULL DEFAULT '',wbs TEXT NOT NULL DEFAULT '',application_date TEXT NOT NULL DEFAULT '',acceptance_date TEXT NOT NULL DEFAULT '',project_status TEXT NOT NULL DEFAULT '',lead_unit TEXT NOT NULL DEFAULT '',principal_investigator TEXT NOT NULL DEFAULT '',topic_lead_unit TEXT NOT NULL DEFAULT '',topic_leader TEXT NOT NULL DEFAULT '',undertaking_company TEXT NOT NULL DEFAULT '',technical_direction TEXT NOT NULL DEFAULT '',introduction TEXT NOT NULL DEFAULT '',research_content TEXT NOT NULL DEFAULT '',management_agency TEXT NOT NULL DEFAULT '',national_funding TEXT NOT NULL DEFAULT '',self_funding TEXT NOT NULL DEFAULT '',matching_funding TEXT NOT NULL DEFAULT '',company_national_funding TEXT NOT NULL DEFAULT '',company_self_funding TEXT NOT NULL DEFAULT '',company_matching_funding TEXT NOT NULL DEFAULT '',has_matching TEXT NOT NULL DEFAULT '',health_status TEXT NOT NULL DEFAULT '',health_reason TEXT NOT NULL DEFAULT '',
  project_name TEXT NOT NULL, project_no TEXT NOT NULL DEFAULT '', region TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT '', specific_type TEXT NOT NULL DEFAULT '', project_year INTEGER NOT NULL,
  responsible_department TEXT NOT NULL DEFAULT '', owner TEXT NOT NULL DEFAULT '', lead_participating_units TEXT NOT NULL DEFAULT '', total_funding TEXT NOT NULL DEFAULT '', company_total_funding TEXT NOT NULL DEFAULT '',
  planned_start_date TEXT NOT NULL DEFAULT '', planned_end_date TEXT NOT NULL DEFAULT '', success_date TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', internal_support_department TEXT NOT NULL DEFAULT '', external_support_department TEXT NOT NULL DEFAULT '', supervising_unit TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0,
- created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(project_name,success_date));
+ created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(project_name));
 CREATE TABLE IF NOT EXISTS project_milestones(
- id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT NOT NULL, project_success_date TEXT NOT NULL, name TEXT NOT NULL, planned_date TEXT NOT NULL, actual_completion_date TEXT NOT NULL DEFAULT '', status TEXT NOT NULL CHECK(status IN ('未开始','进行中','已完成','已延期','已取消')), sort_order INTEGER NOT NULL DEFAULT 0, weight_basis_points INTEGER CHECK(weight_basis_points BETWEEN 0 AND 10000), description TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(project_name,project_success_date) REFERENCES projects(project_name,success_date) ON UPDATE CASCADE ON DELETE CASCADE);
+ id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT NOT NULL, project_success_date TEXT NOT NULL, name TEXT NOT NULL, planned_date TEXT NOT NULL, actual_completion_date TEXT NOT NULL DEFAULT '', status TEXT NOT NULL CHECK(status IN ('未开始','进行中','已完成','已延期','已取消')), sort_order INTEGER NOT NULL DEFAULT 0, weight_basis_points INTEGER CHECK(weight_basis_points BETWEEN 0 AND 10000), description TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(project_name) REFERENCES projects(project_name) ON UPDATE CASCADE ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS metric_definitions(code TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL CHECK(category IN ('funding','outcome')), unit TEXT NOT NULL, precision INTEGER NOT NULL DEFAULT 0, default_aggregation TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS project_requirements(
- id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT NOT NULL, project_success_date TEXT NOT NULL, milestone_id INTEGER REFERENCES project_milestones(id) ON UPDATE CASCADE ON DELETE SET NULL, target_date TEXT NOT NULL, metric_code TEXT NOT NULL REFERENCES metric_definitions(code), outcome_category TEXT NOT NULL DEFAULT '', funding_source TEXT NOT NULL DEFAULT '', target_value TEXT NOT NULL, target_mode TEXT NOT NULL CHECK(target_mode IN ('cumulative','period')), comparison TEXT NOT NULL CHECK(comparison IN ('gte','lte','eq')), calculation_strategy TEXT NOT NULL CHECK(calculation_strategy IN ('LATEST_CUMULATIVE_TARGET','SUM_PERIOD_TARGETS')), description TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(project_name,project_success_date) REFERENCES projects(project_name,success_date) ON UPDATE CASCADE ON DELETE CASCADE);
+ id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT NOT NULL, project_success_date TEXT NOT NULL, outcome_name TEXT NOT NULL DEFAULT '',unit TEXT NOT NULL DEFAULT '',milestone_id INTEGER REFERENCES project_milestones(id) ON UPDATE CASCADE ON DELETE SET NULL, target_date TEXT NOT NULL, metric_code TEXT NOT NULL REFERENCES metric_definitions(code), outcome_category TEXT NOT NULL DEFAULT '', funding_source TEXT NOT NULL DEFAULT '', target_value TEXT NOT NULL, target_mode TEXT NOT NULL CHECK(target_mode IN ('cumulative','period')), comparison TEXT NOT NULL CHECK(comparison IN ('gte','lte','eq')), calculation_strategy TEXT NOT NULL CHECK(calculation_strategy IN ('LATEST_CUMULATIVE_TARGET','SUM_PERIOD_TARGETS')), description TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(project_name) REFERENCES projects(project_name) ON UPDATE CASCADE ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS project_actuals(
- id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT NOT NULL, project_success_date TEXT NOT NULL, occurred_date TEXT NOT NULL, metric_code TEXT NOT NULL REFERENCES metric_definitions(code), outcome_category TEXT NOT NULL DEFAULT '', funding_source TEXT NOT NULL DEFAULT '', value TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', reference TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(project_name,project_success_date) REFERENCES projects(project_name,success_date) ON UPDATE CASCADE ON DELETE CASCADE);
+ id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT NOT NULL, project_success_date TEXT NOT NULL, outcome_name TEXT NOT NULL DEFAULT '',unit TEXT NOT NULL DEFAULT '',occurred_date TEXT NOT NULL, metric_code TEXT NOT NULL REFERENCES metric_definitions(code), outcome_category TEXT NOT NULL DEFAULT '', funding_source TEXT NOT NULL DEFAULT '', value TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', reference TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(project_name) REFERENCES projects(project_name) ON UPDATE CASCADE ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS project_status_records(
- id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT NOT NULL, project_success_date TEXT NOT NULL, recorded_at TEXT NOT NULL, stage TEXT NOT NULL DEFAULT '', risk_level TEXT NOT NULL CHECK(risk_level IN ('无风险','低','中','高')), needs_attention INTEGER NOT NULL DEFAULT 0, current_situation TEXT NOT NULL DEFAULT '', risk_description TEXT NOT NULL DEFAULT '', action_taken TEXT NOT NULL DEFAULT '', action_result TEXT NOT NULL DEFAULT '', next_plan TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(project_name,project_success_date) REFERENCES projects(project_name,success_date) ON UPDATE CASCADE ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT NOT NULL DEFAULT '', project_success_date TEXT NOT NULL DEFAULT '', object_type TEXT NOT NULL, record_key TEXT NOT NULL, action TEXT NOT NULL, operator TEXT NOT NULL, operated_at TEXT NOT NULL, before_json TEXT, after_json TEXT);
+ id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT NOT NULL, project_success_date TEXT NOT NULL, risk_closed_date TEXT NOT NULL DEFAULT '',recorded_at TEXT NOT NULL, stage TEXT NOT NULL DEFAULT '', risk_level TEXT NOT NULL CHECK(risk_level IN ('无风险','低','中','高')), needs_attention INTEGER NOT NULL DEFAULT 0, current_situation TEXT NOT NULL DEFAULT '', risk_description TEXT NOT NULL DEFAULT '', action_taken TEXT NOT NULL DEFAULT '', action_result TEXT NOT NULL DEFAULT '', next_plan TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(project_name) REFERENCES projects(project_name) ON UPDATE CASCADE ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS audit_logs(project_id TEXT NOT NULL DEFAULT '',id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT NOT NULL DEFAULT '', project_success_date TEXT NOT NULL DEFAULT '', object_type TEXT NOT NULL, record_key TEXT NOT NULL, action TEXT NOT NULL, operator TEXT NOT NULL, operated_at TEXT NOT NULL, before_json TEXT, after_json TEXT);
 CREATE INDEX IF NOT EXISTS idx_projects_filters ON projects(region,project_year,type,archived);
 CREATE INDEX IF NOT EXISTS idx_milestones_project_date ON project_milestones(project_name,project_success_date,planned_date,sort_order);
 CREATE INDEX IF NOT EXISTS idx_requirements_project_date ON project_requirements(project_name,project_success_date,target_date,metric_code,outcome_category);
@@ -98,11 +109,35 @@ CREATE INDEX IF NOT EXISTS idx_status_project_date ON project_status_records(pro
 INSERT OR IGNORE INTO schema_versions(version,applied_at) VALUES(3,datetime('now'));
 INSERT OR IGNORE INTO metric_definitions(code,name,category,unit,precision,default_aggregation,enabled) VALUES
  ('funding','经费执行','funding','万元',6,'SUM_TO_DATE',1),('outcome','成果数量','outcome','项',0,'SUM_TO_DATE',1);`
-	if err := s.installCompositeSchema(schema); err != nil {
+	if err := s.installNameSchema(schema); err != nil {
+		return err
+	}
+	if err := s.ensureManagerColumn(); err != nil {
+		return err
+	}
+	if err := s.ensureProjectIdentityColumns(); err != nil {
+		return err
+	}
+	if err := s.ensureRiskColumn(); err != nil {
+		return err
+	}
+	if err := s.ensureOutcomeColumns(); err != nil {
 		return err
 	}
 	// Retire the old configurable ledger dimensions without changing project values.
 	if _, err := s.db.Exec(`UPDATE config SET payload=json_remove(payload,'$.provinces','$.projectTypes','$.stages','$.riskLevels') WHERE id=1`); err != nil {
+		return err
+	}
+	if err := s.installBusinessSchema(); err != nil {
+		return err
+	}
+	if err := s.installDetailSchema(); err != nil {
+		return err
+	}
+	if err := s.installActivitySchema(); err != nil {
+		return err
+	}
+	if err := s.installWorkflowSchema(); err != nil {
 		return err
 	}
 	return s.seedSystemData()
@@ -138,10 +173,11 @@ func (s *Server) seedSystemData() error {
 	return nil
 }
 func defaultConfig() Dictionary {
-	return Dictionary{MilestoneStatuses: []string{"未开始", "进行中", "已完成", "已延期", "已取消"}, OutcomeCategories: []string{"论文", "专利", "报告", "标准", "系统", "其他"}}
+	return Dictionary{ImportRoles: []string{"admin"}, MilestoneStatuses: []string{"未开始", "进行中", "已完成", "已延期", "已取消"}, OutcomeCategories: []string{"论文", "专利", "报告", "标准", "系统", "其他"}}
 }
 
 func (s *Server) routes() {
+	s.mux.HandleFunc("GET /api/project-managers", s.projectManagers)
 	s.mux.HandleFunc("GET /api/health", s.health)
 	s.mux.HandleFunc("POST /api/login", s.login)
 	s.mux.HandleFunc("PUT /api/me/password", s.changePassword)
@@ -153,14 +189,20 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/users/{id}", s.updateUser)
 	s.mux.HandleFunc("GET /api/metrics", s.metrics)
 	s.mux.HandleFunc("GET /api/projects", s.listProjects)
+	s.mux.HandleFunc("GET /api/todos", s.listTodos)
+	s.businessRoutes()
+	s.activityRoutes()
+	s.mux.HandleFunc("POST /api/project/detail-record", s.requireProjectDate(s.saveDetailRecord))
 	s.mux.HandleFunc("GET /api/projects/filter-options", s.projectFilterOptions)
 	s.mux.HandleFunc("POST /api/projects", s.createProject)
 	s.mux.HandleFunc("POST /api/projects/export", s.exportProjects)
 	s.mux.HandleFunc("POST /api/projects/import/preview", s.previewImport)
 	s.mux.HandleFunc("GET /api/projects/import/template", s.importTemplate)
 	s.mux.HandleFunc("POST /api/projects/import", s.commitImport)
-	s.mux.HandleFunc("DELETE /api/projects", s.clearProjects)
+
 	s.mux.HandleFunc("GET /api/project", s.requireProjectDate(s.projectDetail))
+	s.mux.HandleFunc("GET /api/project/audits", s.requireProjectDate(s.projectAudits))
+	s.mux.HandleFunc("POST /api/project/progress", s.requireProjectDate(s.updateProgress))
 	s.mux.HandleFunc("PUT /api/project", s.requireProjectDate(s.updateProject))
 	s.mux.HandleFunc("DELETE /api/project", s.requireProjectDate(s.deleteProject))
 	s.mux.HandleFunc("POST /api/project/rename", s.renameProject)
@@ -336,7 +378,8 @@ func (s *Server) dictAuthenticated(w http.ResponseWriter) {
 	jsonOut(w, 200, d)
 }
 func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.require(w, r, "admin"); !ok {
+	u, ok := s.require(w, r, "admin")
+	if !ok {
 		return
 	}
 	var d Dictionary
@@ -344,8 +387,37 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "里程碑状态和成果类别不能为空")
 		return
 	}
+	for _, role := range d.ImportRoles {
+		if role != "admin" && role != "user" {
+			badRequest(w, "导入角色无效")
+			return
+		}
+	}
+	if d.DeletePolicy != "" && d.DeletePolicy != "cascade" {
+		badRequest(w, "删除策略无效")
+		return
+	}
+	old, err := s.businessConfig()
+	if err != nil {
+		internal(w, err)
+		return
+	}
 	b, _ := json.Marshal(d)
-	if _, err := s.db.Exec("UPDATE config SET payload=? WHERE id=1", b); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE config SET payload=? WHERE id=1", b); err != nil {
+		internal(w, err)
+		return
+	}
+	if err = insertAudit(tx, "", "config", "1", "update", u.ID, old, d); err != nil {
+		internal(w, err)
+		return
+	}
+	if err = tx.Commit(); err != nil {
 		internal(w, err)
 		return
 	}

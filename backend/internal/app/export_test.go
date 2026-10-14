@@ -10,7 +10,7 @@ import (
 )
 
 func TestProjectExportWorkbook(t *testing.T) {
-	d := ProjectDetail{Project: Project{SuccessDate: "2026", ProjectName: "=公式项目", ProjectNo: "00001", TotalFunding: "123.45"}, AsOfDate: "2026-09-22",
+	d := ProjectDetail{Project: Project{SuccessDate: "2026-01-01", ProjectName: "=公式项目", ProjectNo: "00001", TotalFunding: "123.45"}, AsOfDate: "2026-09-22",
 		Milestones:   []Milestone{{ID: 1, Name: "启动"}, {ID: 2, Name: "验收"}},
 		Requirements: []Requirement{{MilestoneID: exportID(2), MetricCode: "funding", FundingSource: "national", TargetValue: 10000}},
 		Statuses:     []StatusRecord{{ID: 1, RecordedAt: "2026-01-01T09:00:00+08:00", CurrentSituation: "首条\n完整换行", ActionTaken: "已采取动作"}, {ID: 2, RecordedAt: "2026-02-01T09:00:00+08:00", CurrentSituation: "末条", NextPlan: "完整计划"}}}
@@ -23,8 +23,8 @@ func TestProjectExportWorkbook(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if len(f.GetSheetList()) != 1 {
-		t.Fatal("expected one sheet")
+	if len(f.GetSheetList()) != 5 {
+		t.Fatal("expected ledger, funding details, topics, funding progress and outcomes")
 	}
 	rows, err := f.GetRows("项目台账")
 	if err != nil {

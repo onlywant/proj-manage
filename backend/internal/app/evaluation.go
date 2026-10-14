@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-type metricKey struct{ Code, Category, FundingSource string }
+type metricKey struct{ Code, Category, FundingSource, Name, Unit string }
 
 func (s *Server) calculate(projectName, asOf string, dates ...string) ([]Evaluation, error) {
 	if !validDate(asOf, true) {
@@ -31,25 +31,36 @@ func (s *Server) calculate(projectName, asOf string, dates ...string) ([]Evaluat
 func calculateRecords(reqs []Requirement, actuals []Actual, asOf string) []Evaluation {
 	reqGroups := map[metricKey][]Requirement{}
 	actualSums := map[metricKey]decimal.Decimal{}
+	latestFunding := map[metricKey]Actual{}
+	hasActual := map[metricKey]bool{}
 	keys := map[metricKey]bool{}
 	for _, r := range reqs {
 		if r.TargetDate <= asOf {
-			k := metricKey{r.MetricCode, r.OutcomeCategory, r.FundingSource}
+			k := metricKey{r.MetricCode, r.OutcomeCategory, r.FundingSource, r.OutcomeName, r.Unit}
 			reqGroups[k] = append(reqGroups[k], r)
 			keys[k] = true
 		}
 	}
 	for _, a := range actuals {
 		if a.OccurredDate <= asOf {
-			k := metricKey{a.MetricCode, a.OutcomeCategory, a.FundingSource}
-			actualSums[k] = actualSums[k].Add(decimal.NewFromFloat(a.Value))
+			k := metricKey{a.MetricCode, a.OutcomeCategory, a.FundingSource, a.OutcomeName, a.Unit}
+			if a.MetricCode == "funding" {
+				old, exists := latestFunding[k]
+				if !exists || newerActual(a, &old) {
+					latestFunding[k] = a
+					actualSums[k] = decimal.NewFromFloat(a.Value)
+				}
+			} else {
+				actualSums[k] = actualSums[k].Add(decimal.NewFromFloat(a.Value))
+			}
+			hasActual[k] = true
 			keys[k] = true
 		}
 	}
 	out := make([]Evaluation, 0, len(keys))
 	for k := range keys {
 		actual, _ := actualSums[k].Float64()
-		ev := Evaluation{MetricCode: k.Code, OutcomeCategory: k.Category, FundingSource: k.FundingSource, ActualValue: actual}
+		ev := Evaluation{MetricCode: k.Code, OutcomeCategory: k.Category, FundingSource: k.FundingSource, OutcomeName: k.Name, Unit: k.Unit, ActualValue: actual, HasActual: hasActual[k]}
 		group := reqGroups[k]
 		if len(group) > 0 {
 			sort.SliceStable(group, func(i, j int) bool { return group[i].TargetDate < group[j].TargetDate })
@@ -83,6 +94,10 @@ func calculateRecords(reqs []Requirement, actuals []Actual, asOf string) []Evalu
 				ev.Comparison = periodComparison
 			}
 			ev.RequiredValue = &required
+			if !ev.HasActual {
+				out = append(out, ev)
+				continue
+			}
 			diff, _ := actualSums[k].Sub(requiredDecimal).Float64()
 			ev.Difference = &diff
 			if required > 0 {
@@ -108,7 +123,10 @@ func calculateRecords(reqs []Requirement, actuals []Actual, asOf string) []Evalu
 		if out[i].FundingSource != out[j].FundingSource {
 			return out[i].FundingSource < out[j].FundingSource
 		}
-		return out[i].OutcomeCategory < out[j].OutcomeCategory
+		if out[i].OutcomeCategory != out[j].OutcomeCategory {
+			return out[i].OutcomeCategory < out[j].OutcomeCategory
+		}
+		return out[i].OutcomeName < out[j].OutcomeName
 	})
 	return out
 }

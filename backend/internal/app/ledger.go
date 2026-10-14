@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/shopspring/decimal"
 )
@@ -57,14 +58,40 @@ func validateLedger(p *Project) error {
 	if p.HasMatching == "否" && p.CompanyMatchingFunding != "" && p.CompanyMatchingFunding != "0" {
 		return fmt.Errorf("无国网配套时，我司国网配套金额不能大于零")
 	}
-	// A year-only application date is valid: do not invent January 1 for legacy ledgers.
+	for _, total := range []struct {
+		label   string
+		value   *string
+		sources []string
+	}{
+		{"项目总经费", &p.TotalFunding, []string{p.NationalFunding, p.SelfFunding}},
+		{"我司总经费", &p.CompanyTotalFunding, []string{p.CompanyNationalFunding, p.CompanySelfFunding, p.CompanyMatchingFunding}},
+	} {
+		sum, complete := decimal.Zero, true
+		for _, source := range total.sources {
+			if source == "" {
+				complete = false
+				break
+			}
+			d, _ := decimal.NewFromString(source)
+			sum = sum.Add(d)
+		}
+		if complete {
+			if *total.value != "" && *total.value != sum.String() {
+				return fmt.Errorf("%s须等于各经费来源之和（%s万元）", total.label, sum.String())
+			}
+			*total.value = sum.String()
+		}
+	}
 	for _, v := range []string{p.ApplicationDate, p.SuccessDate} {
-		if v != "" && !validDate(v, false) && !(len(v) == 4 && v >= "1900" && v <= "2200") {
-			return fmt.Errorf("申报日期须为 YYYY 或 YYYY-MM-DD")
+		if !validDate(v, false) {
+			return fmt.Errorf("申报日期须为 YYYY-MM-DD")
 		}
 	}
 	if !validDate(p.AcceptanceDate, false) {
 		return fmt.Errorf("验收时间格式须为 YYYY-MM-DD")
+	}
+	if p.AcceptanceDate > time.Now().Format("2006-01-02") {
+		return fmt.Errorf("验收时间不能晚于当前日期")
 	}
 	return nil
 }
@@ -75,6 +102,7 @@ type HealthAssessment struct {
 }
 
 type FundingSummary struct {
+	UpdatedOn string   `json:"updatedOn"`
 	Source    string   `json:"source"`
 	Label     string   `json:"label"`
 	Budget    string   `json:"budget"`
@@ -86,12 +114,18 @@ type FundingSummary struct {
 func fundingSummary(p Project, actuals []Actual, asOf string) []FundingSummary {
 	rows := []FundingSummary{{Source: "national", Label: "国拨", Budget: p.CompanyNationalFunding}, {Source: "self", Label: "自筹", Budget: p.CompanySelfFunding}, {Source: "matching", Label: "国网配套", Budget: p.CompanyMatchingFunding}}
 	for i := range rows {
-		sum := decimal.Zero
+		var latest *Actual
 		for _, a := range actuals {
-			if a.MetricCode == "funding" && a.FundingSource == rows[i].Source && a.OccurredDate <= asOf {
-				sum = sum.Add(decimal.NewFromFloat(a.Value))
+			if a.MetricCode == "funding" && a.FundingSource == rows[i].Source && a.OccurredDate <= asOf && newerActual(a, latest) {
+				copy := a
+				latest = &copy
 			}
 		}
+		if latest == nil {
+			continue
+		}
+		sum := decimal.NewFromFloat(latest.Value)
+		rows[i].UpdatedOn = latest.OccurredDate
 		rows[i].Actual = sum.String()
 		if budget, err := decimal.NewFromString(rows[i].Budget); err == nil {
 			rows[i].Remaining = budget.Sub(sum).String()
@@ -102,6 +136,10 @@ func fundingSummary(p Project, actuals []Actual, asOf string) []FundingSummary {
 		}
 	}
 	return rows
+}
+
+func newerActual(a Actual, b *Actual) bool {
+	return b == nil || a.OccurredDate > b.OccurredDate || a.OccurredDate == b.OccurredDate && (a.UpdatedAt > b.UpdatedAt || a.UpdatedAt == b.UpdatedAt && a.ID > b.ID)
 }
 
 func assessHealth(p Project, milestones []Milestone, statuses []StatusRecord, evaluations []Evaluation, asOf string, actualSets ...[]Actual) HealthAssessment {
@@ -123,17 +161,29 @@ func assessHealth(p Project, milestones []Milestone, statuses []StatusRecord, ev
 			latest = v
 		}
 	}
-	if latest != nil && (latest.RiskLevel != "" && latest.RiskLevel != "无风险" || latest.NeedsAttention) {
-		add("有风险", "最新动态存在风险或需要关注："+latest.RiskDescription)
+	for _, v := range statuses {
+		if len(v.RecordedAt) < 10 || v.RecordedAt[:10] > asOf {
+			continue
+		}
+		if (v.RiskLevel != "" && v.RiskLevel != "无风险" || v.NeedsAttention) && (v.RiskClosedDate == "" || v.RiskClosedDate > asOf) {
+			reason := "未解决风险"
+			if v.RiskDescription != "" {
+				reason += "：" + v.RiskDescription
+			}
+			add("有风险", reason)
+		}
 	}
 	for _, m := range milestones {
-		if m.Status != "已完成" && m.Status != "已取消" && (m.Status == "已延期" || m.PlannedDate != "" && m.PlannedDate < asOf) {
+		if milestoneOverdue(m, asOf) {
 			add("有问题", "节点延期："+m.Name)
 		}
 	}
 	for _, e := range evaluations {
 		if e.Met != nil && !*e.Met {
 			label := e.OutcomeCategory
+			if e.OutcomeName != "" {
+				label = e.OutcomeName
+			}
 			if e.MetricCode == "funding" {
 				label = map[string]string{"national": "国拨", "self": "自筹", "matching": "国网配套"}[e.FundingSource] + "经费"
 			}
@@ -147,12 +197,13 @@ func assessHealth(p Project, milestones []Milestone, statuses []StatusRecord, ev
 			}
 		}
 	}
-	stage := p.ProjectStatus
-	if latest != nil && latest.Stage != "" {
-		stage = latest.Stage
-	}
+	stage := calculatedProjectStatus(p, milestones, asOf)
 	if p.PlannedEndDate != "" && p.PlannedEndDate < asOf && stage != "已验收" && stage != "已完成" && stage != "已结题" && stage != "终止" && !p.Archived {
 		add("有问题", "已超过结题时间，项目尚未完成")
 	}
 	return h
+}
+
+func milestoneOverdue(m Milestone, asOf string) bool {
+	return m.Status != "已取消" && m.PlannedDate != "" && m.PlannedDate < asOf && (m.ActualCompletionDate == "" || m.ActualCompletionDate > asOf)
 }

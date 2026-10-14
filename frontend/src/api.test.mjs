@@ -11,6 +11,28 @@ let expired = 0
 setSessionExpiredHandler(() => { expired++ })
 const response = status => new Response(JSON.stringify({ error: '请求失败' }), { status })
 
+test('null response data stays null instead of becoming an envelope object', async () => {
+  globalThis.fetch = async () => new Response(JSON.stringify({ data: null }))
+  assert.equal(await api.planTemplates(), null)
+})
+
+test('detail exposes pending initialization and initialization submits explicit starting point and reset confirmation', async () => {
+  globalThis.fetch = async () => new Response(JSON.stringify({ data: { project: { id: 'p-history', projectName: '历史项目' }, workflowInitializationRequired: true } }))
+  const detail = await api.projectDetail('历史项目', '2026-10-13', '', 'p-history')
+  assert.equal(detail.workflowInitializationRequired, true)
+  let sent, path, method
+  globalThis.fetch = async (url, init) => {
+    path = url; method = init.method; sent = JSON.parse(init.body)
+    return new Response(JSON.stringify({ data: { id: 1, projectId: 'p-history', initializationRequired: false, nodes: [] } }))
+  }
+  const input = { projectId: 'p-history', stage: 'accepted', actualDate: '', result: '已确认验收通过', evidence: '', version: 3, confirmReset: true }
+  const plan = await api.initializeProjectWorkflow(input)
+  assert.equal(path, '/api/project/plan')
+  assert.equal(method, 'POST')
+  assert.deepEqual(sent, input)
+  assert.equal(plan.initializationRequired, false)
+})
+
 test('expired session clears persisted identity and notifies the app', async () => {
   setAccessToken('expired')
   storage.set('ledger-user', '{}')
@@ -58,7 +80,20 @@ test('funding execution sends direct 万元 values and independent sources', asy
   assert.equal(sent.fundingSource, 'matching')
 })
 
-test('same-name projects are located and exported by success date', async () => {
+test('progress update uses hidden identity and preserves named outcome units', async () => {
+  let sent, path
+  globalThis.fetch = async (url, init) => { path = url; sent = JSON.parse(init.body); return new Response(JSON.stringify({ data: {} })) }
+  await api.updateProgress('p-hidden', 7, [{ id: 12, name: '中期', plannedDate: '2026-10-08', status: '未开始', version: 2 }], [{ metricCategory: '成果', outcomeCategory: '专利', outcomeName: '发明专利', unit: '件', actualValue: 0, occurredDate: '2026-10-08' }], { recordedAt: '2026-10-08T12:00:00+08:00', projectStage: '中期', riskLevel: '无风险' })
+  assert.equal(new URL(path, 'http://localhost').searchParams.get('projectId'), 'p-hidden')
+  assert.equal(sent.version, 7)
+  assert.equal(sent.milestones[0].id, 12)
+  assert.equal(sent.actuals[0].value, 0)
+  assert.equal(sent.actuals[0].outcomeName, '发明专利')
+  assert.equal(sent.actuals[0].unit, '件')
+  assert.equal(sent.status.stage, '中期')
+})
+
+test('legacy success date metadata remains compatible with name-based requests', async () => {
   const requests = []
   globalThis.fetch = async (path, init = {}) => {
     requests.push({ path, body: init.body ? JSON.parse(init.body) : null })

@@ -44,7 +44,9 @@ func (s *Server) projectFilterOptions(w http.ResponseWriter, r *http.Request) {
 		if p.ProjectYear > 0 {
 			values["projectYear"] = strconv.Itoa(p.ProjectYear)
 		}
-		values["healthStatus"] = s.enrichProject(p, time.Now().Format("2006-01-02")).Health.Status
+		item := s.enrichProject(p, time.Now().Format("2006-01-02"))
+		values["healthStatus"] = item.Health.Status
+		values["projectStatus"] = item.Project.ProjectStatus
 		for key, value := range values {
 			if strings.TrimSpace(value) != "" {
 				sets[key][value] = true
