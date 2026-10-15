@@ -1,432 +1,443 @@
 package app
 
 import (
+	"database/sql"
+	"encoding/json"
 	"fmt"
+	"github.com/xuri/excelize/v2"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/shopspring/decimal"
-	"github.com/xuri/excelize/v2"
 )
 
 type ImportRow struct {
-	Milestones []Milestone `json:"milestones"`
-	Row        int         `json:"row"`
-	Project    Project     `json:"project"`
-	Errors     []string    `json:"errors"`
-	Warnings   []string    `json:"warnings"`
-	Exists     bool        `json:"exists"`
+	Sheet       string            `json:"sheet"`
+	SourceSheet string            `json:"sourceSheet,omitempty"`
+	Row         int               `json:"row"`
+	Project     Project           `json:"project"`
+	Fields      map[string]string `json:"fields"`
+	Record      *ModuleRecord     `json:"record,omitempty"`
+	Issue       *ProjectIssue     `json:"issue,omitempty"`
+	Progress    *ProgressRecord   `json:"progress,omitempty"`
+	Errors      []string          `json:"errors"`
+	Warnings    []string          `json:"warnings"`
+	Exists      bool              `json:"exists"`
 }
 
-func cleanCell(v string) string {
-	v = strings.TrimSpace(v)
-	if v == "/" || v == "-" || v == "—" {
-		return ""
+func importFields(sheet string) []exportField {
+	switch sheet {
+	case "项目台账":
+		return ledgerImportFields()
+	case "基本信息":
+		return basicExportFields
+	case "时间信息":
+		return dateExportFields
+	case "本单位课题":
+		return topicFields
+	case "资金要求与使用":
+		return fundingFields
+	case "成果要求与进展":
+		return outcomeFields
+	case "问题清单":
+		return issueFields
+	case "跟进记录":
+		return progressFields
 	}
-	return v
+	return nil
 }
-func parseLedgerRows(rows [][]string) ([]ImportRow, error) {
-	if len(rows) < 2 {
-		return nil, fmt.Errorf("工作表没有项目数据")
+func applyProjectFields(p Project, fields map[string]string) (Project, error) {
+	m := objectMap(p)
+	allowed := map[string]bool{}
+	for _, f := range ledgerImportFields() {
+		allowed[f.Key] = true
 	}
-	headers := map[string]int{}
-	for i, h := range rows[0] {
-		headers[strings.ReplaceAll(strings.TrimSpace(h), "\n", "")] = i
-	}
-	for _, h := range []string{"项目名称"} {
-		if _, ok := headers[h]; !ok {
-			return nil, fmt.Errorf("缺少台账表头：%s", h)
+	for k, v := range fields {
+		if !allowed[k] {
+			return p, fmt.Errorf("导入字段%s无效", k)
 		}
-	}
-	result := []ImportRow{}
-	seen := map[string]int{}
-	for i, row := range rows[1:] {
-		get := func(h string) string {
-			if _, ok := headers[h]; !ok {
-				aliases := map[string]string{"承担部门": "公司内牵头部门", "内部支撑部门": "公司内其他部门", "技术方向": "技术方向（标签）", "项目编号": "相关编号", "中期计划日期": "计划中期时间", "中期实际日期": "实际中期时间", "结题计划日期": "计划结题时间", "结题实际日期": "实际结题时间", "验收实际日期": "验收时间"}
-				if alias := aliases[h]; alias != "" {
-					h = alias
-				}
-			}
-			col, ok := headers[h]
-			if !ok || col >= len(row) {
-				return ""
-			}
-			return cleanCell(row[col])
-		}
-		name := get("项目名称")
-		if name == "" {
-			populated := false
-			for _, v := range row {
-				if strings.TrimSpace(v) != "" {
-					populated = true
-					break
-				}
-			}
-			if populated {
-				result = append(result, ImportRow{Row: i + 2, Errors: []string{"项目名称不能为空"}, Warnings: []string{}})
-			}
+		if v == "" {
 			continue
 		}
-		r := ImportRow{Row: i + 2, Errors: []string{}, Warnings: []string{}}
-		p := Project{ProjectName: name, ProjectClassification: get("项目分类"), Type: get("项目大类"), SpecificType: get("项目具体类型"), SupervisingUnit: get("主管部门"), Source: get("所属专项"), WBS: get("WBS号"), LeadUnit: get("牵头单位"), PrincipalInvestigator: get("项目总负责人"), LeadParticipatingUnits: get("参与单位"), TopicLeadUnit: get("课题牵头单位"), TopicLeader: get("课题负责人"), UndertakingCompany: get("承担公司（只针对分子公司）"), ResponsibleDepartment: get("承担部门"), Owner: get("公司内项目负责人"), ProjectStatus: get("项目状态"), Role: get("本单位在项目中的角色"), TechnicalDirection: get("技术方向"), ProjectNo: get("项目编号"), Introduction: get("项目简介"), ResearchContent: get("智芯研究内容"), ManagementAgency: get("项目管理专业机构"), HasMatching: get("是否有国网配套"), HealthStatus: "正常"}
-		if p.Type == "" {
-			p.Type = get("项目类型")
-		}
-		p.ManagerID = get("项目管理人账号")
-		p.SerialNo = get("序号")
-		p.MatchingUnit = get("国网配套单位")
-		p.InternalSupportDepartment = get("公司内其他部门")
-		p.Notes = get("备注")
-		p.ChokePoint = get("是否属于卡脖子")
-		p.BroadImpact = get("是否属于点大面广")
-		for _, entry := range []struct {
-			label string
-			value *string
-		}{{"申报报备时间", &p.ReportingDate}, {"申报决策时间", &p.DecisionDate}, {"启动时间", &p.StartDate}, {"签署保密协议书时间", &p.ConfidentialityDate}, {"建项时间", &p.EstablishmentDate}} {
-			raw := get(entry.label)
-			if date, ok := ledgerDate(raw, false); ok {
-				*entry.value = date
-			} else {
-				r.Errors = append(r.Errors, entry.label+"须为YYYY-MM-DD："+raw)
+		switch k {
+		case "projectYear":
+			n, e := strconv.Atoi(v)
+			if e != nil {
+				return p, fmt.Errorf("项目年份须为整数")
 			}
-		}
-		for _, entry := range []struct {
-			category string
-			value    *string
-		}{{"卡脖子", &p.ChokePoint}, {"点大面广", &p.BroadImpact}} {
-			raw := *entry.value
-			switch raw {
-			case "", "是", "否":
-			case "有":
-				*entry.value = "是"
-			case "无":
-				*entry.value = "否"
-			default:
-				*entry.value = "是"
-				for _, name := range strings.FieldsFunc(raw, func(r rune) bool { return r == '、' || r == '；' || r == ';' || r == '，' || r == ',' }) {
-					p.Tags = append(p.Tags, Tag{Category: entry.category, Name: strings.TrimSpace(name)})
-				}
-			}
-		}
-		for _, name := range strings.FieldsFunc(p.TechnicalDirection, func(r rune) bool { return r == '、' || r == '；' || r == ';' || r == '，' || r == ',' }) {
-			if tagText(name) {
-				p.Tags = append(p.Tags, Tag{Category: "技术方向", Name: strings.TrimSpace(name)})
-			}
-		}
-		if record := get("项目记录"); record != "" {
-			p.Notes += "\n【原表项目记录，发生日期未提供】" + record
-			r.Warnings = append(r.Warnings, "项目记录保留于备注，未伪造发生日期")
-		}
-		if p.ProjectStatus != "" {
-			r.Warnings = append(r.Warnings, "项目状态文本仅作提示，不覆盖节点自动状态："+p.ProjectStatus)
-			if p.ProjectStatus == "中止" || p.ProjectStatus == "终止" {
-				r.Errors = append(r.Errors, "项目状态：中止须独立填写原因并留审计，当前导入不支持")
-			}
-		}
-
-		switch p.HasMatching {
-		case "有":
-			p.HasMatching = "是"
-		case "无":
-			p.HasMatching = "否"
-		case "", "是", "否":
+			m[k] = n
+		case "tags":
+			continue
 		default:
-			r.Warnings = append(r.Warnings, "国网配套标记待确认，原文已保留："+p.HasMatching)
-			p.Introduction += "\n【导入原文】是否有国网配套：" + p.HasMatching
-			p.HasMatching = ""
+			m[k] = v
 		}
-		amounts := []struct {
-			header string
-			value  *string
-		}{{"项目总经费（包括外单位、万元）", &p.TotalFunding}, {"项目总国拨（万元）", &p.NationalFunding}, {"项目总自筹（万元）", &p.SelfFunding}, {"我司总经费（万元）", &p.CompanyTotalFunding}, {"我司获国拨（万元）", &p.CompanyNationalFunding}, {"我司纯自筹（万元）", &p.CompanySelfFunding}, {"我司获国网配套（万元）", &p.CompanyMatchingFunding}}
-		for _, a := range amounts {
-			*a.value = strings.ReplaceAll(get(a.header), ",", "")
-			if *a.value == "无" {
-				*a.value = "0"
-			}
-			if *a.value != "" {
-				if _, err := decimal.NewFromString(*a.value); err != nil {
-					r.Errors = append(r.Errors, a.header+"金额格式错误："+*a.value)
-				}
-			}
-		}
-		if p.HasMatching == "否" && p.CompanyMatchingFunding == "" {
-			p.CompanyMatchingFunding = "0"
-		}
-		dates := []struct {
-			header string
-			value  *string
-			year   bool
-		}{{"申报日期", &p.ApplicationDate, false}, {"申报成功日期", &p.SuccessDate, false}, {"开始时间", &p.PlannedStartDate, false}, {"结题计划日期", &p.PlannedEndDate, false}}
-		for _, d := range dates {
-			raw := get(d.header)
-			parsed, ok := ledgerDate(raw, d.year)
-			if ok {
-				*d.value = parsed
-			} else {
-				r.Errors = append(r.Errors, d.header+"须精确到日，格式为 YYYY-MM-DD："+raw)
-			}
-		}
-		r.Milestones = lifecycleMilestones(p)
-		for _, d := range []struct {
-			header string
-			value  *string
-		}{
-			{"中期计划日期", &r.Milestones[0].PlannedDate},
-			{"中期实际日期", &r.Milestones[0].ActualCompletionDate},
-			{"结题实际日期", &r.Milestones[1].ActualCompletionDate},
-			{"验收实际日期", &r.Milestones[2].ActualCompletionDate},
-		} {
-			raw := get(d.header)
-			if date, ok := ledgerDate(raw, false); ok {
-				*d.value = date
-			} else {
-				r.Errors = append(r.Errors, d.header+"须精确到日，格式为 YYYY-MM-DD："+raw)
-			}
-		}
-		for j := range r.Milestones {
-			m := &r.Milestones[j]
-			if m.ActualCompletionDate != "" {
-				m.Status = "已完成"
-			}
-			if m.PlannedDate == "" && m.Name != "验收" {
-				r.Warnings = append(r.Warnings, m.Name+"节点计划日期未填写，导入后需补充")
-			}
-			if err := validMilestone(m); err != nil {
-				r.Errors = append(r.Errors, m.Name+"节点："+err.Error())
-			}
-		}
-		p.AcceptanceDate = r.Milestones[2].ActualCompletionDate
-		p.PlannedMidtermDate = r.Milestones[0].PlannedDate
-		p.ActualMidtermDate = r.Milestones[0].ActualCompletionDate
-		p.ActualEndDate = r.Milestones[1].ActualCompletionDate
-		if explicit := get("项目年份"); explicit != "" {
-			year, err := strconv.Atoi(explicit)
-			if err != nil {
-				r.Errors = append(r.Errors, "项目年份须为四位整数")
-			}
-			p.ProjectYear = year
-		}
-		key := p.ProjectName
-		if prev, ok := seen[key]; ok {
-			r.Errors = append(r.Errors, fmt.Sprintf("项目名称与第 %d 行重复（%s）", prev, p.SuccessDate))
-		}
-		seen[key] = i + 2
-		for _, v := range []struct{ label, total, a, b, c string }{{"项目总体", p.TotalFunding, p.NationalFunding, p.SelfFunding, "0"}, {"我司", p.CompanyTotalFunding, p.CompanyNationalFunding, p.CompanySelfFunding, p.CompanyMatchingFunding}} {
-			t, e1 := decimal.NewFromString(v.total)
-			a, e2 := decimal.NewFromString(v.a)
-			b, e3 := decimal.NewFromString(v.b)
-			c, e4 := decimal.NewFromString(v.c)
-			if e1 == nil && e2 == nil && e3 == nil && e4 == nil && !t.Equal(a.Add(b).Add(c)) {
-				r.Errors = append(r.Errors, v.label+"总经费与各来源之和不一致")
-			}
-		}
-		if err := validateProject(&p); err != nil {
-			r.Errors = append(r.Errors, err.Error())
-		}
-		r.Project = p
-		result = append(result, r)
 	}
-	return result, nil
+	raw, e := json.Marshal(m)
+	if e != nil {
+		return p, e
+	}
+	e = json.Unmarshal(raw, &p)
+	if e == nil {
+		e = validateProject(&p)
+	}
+	return p, e
 }
-
-func ledgerDate(raw string, allowYear bool) (string, bool) {
-	if raw == "" {
-		return "", true
-	}
-	if len(raw) == 4 {
-		if y, e := strconv.Atoi(raw); e == nil && y >= 1900 && y <= 2200 && allowYear {
-			return raw, true
-		}
-		return "", false
-	}
-	for _, layout := range []string{"2006-01-02", "2006/1/2", "2006.1.2", "2006年1月2日", "2006-1-2", "1/2/06"} {
-		if t, e := time.Parse(layout, raw); e == nil {
-			return t.Format("2006-01-02"), true
-		}
-	}
-	if v, e := strconv.ParseFloat(raw, 64); e == nil && v > 20000 && v < 100000 {
-		if t, e := excelize.ExcelDateToTime(v, false); e == nil {
-			return t.Format("2006-01-02"), true
-		}
-	}
-	return "", false
-}
-
 func (s *Server) previewImport(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireImport(w, r); !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 12<<20)
-	f, err := excelize.OpenReader(r.Body, excelize.Options{UnzipSizeLimit: 64 << 20})
-	if err != nil {
-		badRequest(w, "请上传有效的 Excel .xlsx 台账（最大12MB）")
+	f, e := excelize.OpenReader(r.Body, excelize.Options{UnzipSizeLimit: 64 << 20})
+	if e != nil {
+		badRequest(w, "请上传不超过12MB的有效xlsx文件")
 		return
 	}
 	defer f.Close()
-	sheets := f.GetSheetList()
-	if len(sheets) == 0 {
-		badRequest(w, "文件没有工作表")
+	adapted, ledgerChecks, adapterErr := prepareLedgerWorkbook(f)
+	if adapterErr != nil {
+		badRequest(w, adapterErr.Error())
 		return
 	}
-	sheet := sheets[0]
-	for _, name := range sheets {
-		if name == "政府科技项目（成功）" {
-			sheet = name
-			break
+	if adapted != f {
+		defer adapted.Close()
+		f = adapted
+	}
+	out := []ImportRow{}
+	staged := map[string]Project{}
+	topicNames := map[string]string{}
+	sheets := []string{"项目台账", "基本信息", "时间信息", "本单位课题", "资金要求与使用", "成果要求与进展", "问题清单", "跟进记录"}
+	for _, sheet := range sheets {
+		if index, _ := f.GetSheetIndex(sheet); index < 0 {
+			continue
 		}
-	}
-	rows, err := f.GetRows(sheet, excelize.Options{RawCellValue: true})
-	if err != nil {
-		badRequest(w, "工作表读取失败")
-		return
-	}
-	preview, err := parseLedgerRows(rows)
-	if err != nil {
-		badRequest(w, err.Error())
-		return
-	}
-	if len(preview) == 0 || len(preview) > 5000 {
-		badRequest(w, "导入数量须为1至5000条")
-		return
-	}
-	existing, err := s.db.Query("SELECT project_name,success_date FROM projects")
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	names := map[string]bool{}
-	for existing.Next() {
-		var key ProjectIdentity
-		if err = existing.Scan(&key.ProjectName, &key.SuccessDate); err != nil {
-			existing.Close()
-			internal(w, err)
+		fields := importFields(sheet)
+		if fields == nil {
+			continue
+		}
+		rows, err := f.GetRows(sheet, excelize.Options{RawCellValue: true})
+		if err != nil {
+			badRequest(w, "工作表读取失败")
 			return
 		}
-		names[key.ProjectName] = true
-	}
-	err = existing.Err()
-	existing.Close()
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	for i := range preview {
-		preview[i].Exists = names[preview[i].Project.ProjectName]
-		if preview[i].Exists {
-			preview[i].Errors = append(preview[i].Errors, "项目名称与已有项目重名，不允许覆盖")
+		if len(rows) == 0 {
+			continue
 		}
-		manager, err := s.resolveManager(preview[i].Project.ManagerID)
-		if err != nil {
-			preview[i].Errors = append(preview[i].Errors, err.Error())
-		} else {
-			preview[i].Project.ManagerID = manager
-			if manager == "" {
-				preview[i].Warnings = append(preview[i].Warnings, "项目管理人未分配，导入后需补充")
+		headers := map[string]int{}
+		for i, h := range rows[0] {
+			headers[strings.TrimSpace(h)] = i
+		}
+		for i, row := range rows[1:] {
+			nonempty := false
+			for _, s := range row {
+				if strings.TrimSpace(s) != "" {
+					nonempty = true
+				}
+			}
+			if !nonempty {
+				continue
+			}
+			get := func(h string) string {
+				j, ok := headers[h]
+				if !ok || j >= len(row) {
+					return ""
+				}
+				return strings.TrimSpace(row[j])
+			}
+			name, id := get("项目名称"), get("项目ID")
+			entry := ImportRow{Sheet: sheet, Row: i + 2, Fields: map[string]string{}, Errors: []string{}, Warnings: []string{}}
+			if check, ok := ledgerChecks[i+2]; ok {
+				entry.SourceSheet = check.Sheet
+				entry.Errors = append(entry.Errors, check.Errors...)
+				entry.Warnings = append(entry.Warnings, check.Warnings...)
+			}
+			var p Project
+			if id != "" {
+				p, e = projectByID(s.db, id)
+				if e == sql.ErrNoRows {
+					entry.Errors = append(entry.Errors, "项目ID不存在")
+				} else if e != nil {
+					internal(w, e)
+					return
+				} else if name != "" && name != p.ProjectName {
+					entry.Errors = append(entry.Errors, "项目ID与名称不一致")
+				}
+				entry.Exists = e == nil
+			} else if cached, ok := staged[name]; ok {
+				p = cached
+				entry.Exists = p.Version > 0
+			} else {
+				p, e = s.getProject(name)
+				if e == sql.ErrNoRows {
+					p = Project{ID: "p-" + token(), ProjectName: name, ProjectStatus: "申报中"}
+					staged[name] = p
+				} else if e != nil {
+					internal(w, e)
+					return
+				} else {
+					entry.Exists = true
+				}
+			}
+			if name == "" {
+				entry.Errors = append(entry.Errors, "项目名称必填")
+			}
+			if entry.Exists {
+				version := get("项目版本")
+				if version == "" {
+					entry.Warnings = append(entry.Warnings, "采用预检时项目版本")
+				} else if version != strconv.FormatInt(p.Version, 10) {
+					entry.Errors = append(entry.Errors, "项目版本已变化，请重新导出")
+				}
+			}
+			for _, field := range fields {
+				if _, ok := headers[field.Label]; ok {
+					entry.Fields[field.Key] = get(field.Label)
+				}
+			}
+			if sheet != "基本信息" && sheet != "时间信息" && sheet != "项目台账" && get("记录ID") == "" {
+				hasContent := false
+				for _, v := range entry.Fields {
+					if v != "" {
+						hasContent = true
+						break
+					}
+				}
+				if !hasContent {
+					continue
+				}
+			}
+			entry.Project = p
+			if sheet == "基本信息" || sheet == "时间信息" || sheet == "项目台账" {
+				next, err := applyProjectFields(p, entry.Fields)
+				if err != nil {
+					entry.Errors = append(entry.Errors, err.Error())
+				} else if err = s.validateProjectStatus(next.ProjectStatus); err != nil {
+					entry.Errors = append(entry.Errors, err.Error())
+				}
+				if !entry.Exists {
+					entry.Project = next
+					staged[name] = next
+				}
+			} else if sheet == "问题清单" {
+				v := ProjectIssue{ProjectID: p.ID, Status: "未解决"}
+				if id, _ := strconv.ParseInt(get("记录ID"), 10, 64); id > 0 {
+					tx, err := s.db.Begin()
+					if err != nil {
+						internal(w, err)
+						return
+					}
+					old, err := activityIssue(tx, p.ID, id)
+					tx.Rollback()
+					if err != nil {
+						entry.Errors = append(entry.Errors, "问题记录不存在")
+					} else {
+						v = old
+					}
+				}
+				_ = applyImportValues(&v, entry.Fields)
+				v.ID, _ = strconv.ParseInt(get("记录ID"), 10, 64)
+				v.Version, _ = strconv.ParseInt(get("记录版本"), 10, 64)
+				v.TopicID = get("课题ID")
+				if n, _ := strconv.ParseInt(get("节点ID"), 10, 64); n > 0 {
+					v.NodeID = &n
+				}
+				entry.Issue = &v
+			} else if sheet == "跟进记录" {
+				v := ProgressRecord{ProjectID: p.ID}
+				if id, _ := strconv.ParseInt(get("记录ID"), 10, 64); id > 0 {
+					records, err := fetchProgress(s.db, p.ID)
+					if err != nil {
+						internal(w, err)
+						return
+					}
+					found := false
+					for _, old := range records {
+						if old.ID == id {
+							v = old
+							found = true
+						}
+					}
+					if !found {
+						entry.Errors = append(entry.Errors, "跟进记录不存在")
+					}
+				}
+				_ = applyImportValues(&v, entry.Fields)
+				v.ID, _ = strconv.ParseInt(get("记录ID"), 10, 64)
+				v.Version, _ = strconv.ParseInt(get("记录版本"), 10, 64)
+				if n, _ := strconv.ParseInt(get("节点ID"), 10, 64); n > 0 {
+					v.NodeID = &n
+				}
+				if n, _ := strconv.ParseInt(get("问题ID"), 10, 64); n > 0 {
+					v.IssueID = &n
+				}
+				if validDate(v.RecordedAt, true) {
+					v.RecordedAt += "T09:00:00+08:00"
+				}
+				if err := validProgress(&v); err != nil {
+					entry.Errors = append(entry.Errors, err.Error())
+				}
+				entry.Progress = &v
+			} else {
+				kind := map[string]string{"本单位课题": "topic", "资金要求与使用": "funding", "成果要求与进展": "outcome"}[sheet]
+				v := ModuleRecord{Kind: kind, ID: get("记录ID"), TopicID: get("课题ID")}
+				if v.ID != "" {
+					records, err := fetchModuleRecords(s.db, p.ID)
+					if err != nil {
+						internal(w, err)
+						return
+					}
+					found := false
+					for _, old := range records {
+						if old.ID == v.ID && (!found || old.Version > v.Version) {
+							v = old
+							found = true
+						}
+					}
+					if !found {
+						entry.Errors = append(entry.Errors, "明细ID不存在")
+					}
+				}
+				v.Version, _ = strconv.ParseInt(get("记录版本"), 10, 64)
+				_ = applyImportValues(&v, entry.Fields)
+				if kind == "topic" {
+					if v.ID == "" {
+						existing, err := fetchModuleRecords(s.db, p.ID)
+						if err != nil {
+							internal(w, err)
+							return
+						}
+						for _, old := range currentModuleRecords(existing, time.Now().In(exportZone).Format("2006-01-02")) {
+							if old.Kind == "topic" && old.Name == v.Name && old.Number == v.Number {
+								v = old
+								break
+							}
+						}
+						if v.ID == "" {
+							v.ID = "r-" + token()
+						}
+					}
+					topicNames[p.ID+"/"+v.Name] = v.ID
+				} else if v.TopicID == "" {
+					v.TopicID = topicNames[p.ID+"/"+get("课题名称")]
+					if v.TopicID == "" && get("课题名称") != "本单位总体" && get("课题名称") != "" {
+						existing, err := fetchModuleRecords(s.db, p.ID)
+						if err != nil {
+							internal(w, err)
+							return
+						}
+						for _, t := range currentModuleRecords(existing, time.Now().In(exportZone).Format("2006-01-02")) {
+							if t.Kind == "topic" && t.Name == get("课题名称") {
+								if v.TopicID != "" && v.TopicID != t.ID {
+									v.TopicID = ""
+									break
+								}
+								v.TopicID = t.ID
+							}
+						}
+						if v.TopicID == "" {
+							entry.Errors = append(entry.Errors, "课题名称不存在或不唯一，请提供课题ID")
+						}
+					}
+				}
+				if err := validateModuleRecord(v); err != nil {
+					entry.Errors = append(entry.Errors, err.Error())
+				}
+				if v.ID == "" {
+					v.ID = "r-" + token()
+				}
+				entry.Record = &v
+			}
+			out = append(out, entry)
+			if len(out) > 5000 {
+				badRequest(w, "最多导入5000条记录")
+				return
 			}
 		}
 	}
-	jsonOut(w, 200, preview)
+	if len(out) == 0 {
+		badRequest(w, "没有识别到可导入模块或项目数据")
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	_, err = s.applyImport(tx, out, "preview")
+	tx.Rollback()
+	if err != nil {
+		if rowErr, ok := err.(*importRowError); ok {
+			for i := range out {
+				if out[i].Sheet == rowErr.Sheet && out[i].Row == rowErr.Row {
+					out[i].Errors = append(out[i].Errors, rowErr.Message)
+				}
+			}
+		} else {
+			badRequest(w, err.Error())
+			return
+		}
+	}
+	jsonOut(w, 200, out)
 }
-
 func (s *Server) importTemplate(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireImport(w, r); !ok {
 		return
 	}
-	f := excelize.NewFile()
-	defer f.Close()
-	headers := baselineHeaders()
-	f.SetSheetName("Sheet1", "政府科技项目（成功）")
-
-	if err := f.SetSheetRow("政府科技项目（成功）", "A1", &headers); err != nil {
-		internal(w, err)
-		return
-	}
-	if err := f.SetColWidth("政府科技项目（成功）", "A", "AO", 24); err != nil {
-		internal(w, err)
-		return
-	}
-	style, err := f.NewStyle(&excelize.Style{NumFmt: 49})
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	if err = f.SetColStyle("政府科技项目（成功）", "A:AO", style); err != nil {
-		internal(w, err)
-		return
-	}
-	if err = addImportRules(f, headers); err != nil {
-		internal(w, err)
-		return
-	}
-	buf, err := f.WriteToBuffer()
-	if err != nil {
-		internal(w, err)
+	data, e := buildProjectWorkbook(nil, false, true)
+	if e != nil {
+		internal(w, e)
 		return
 	}
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-	w.Header().Set("Content-Disposition", "attachment; filename=ledger-import-template.xlsx")
-	w.Write(buf.Bytes())
+	w.Header().Set("Content-Disposition", "attachment; filename=collection.xlsx")
+	w.Write(data)
 }
 
+type importRowError struct {
+	Sheet   string
+	Row     int
+	Message string
+}
+
+func (e *importRowError) Error() string {
+	return fmt.Sprintf("%s第%d行：%s", e.Sheet, e.Row, e.Message)
+}
+func rowImportError(item ImportRow, err error) error {
+	return &importRowError{item.Sheet, item.Row, err.Error()}
+}
+func applyImportValues(target any, fields map[string]string) error {
+	m := objectMap(target)
+	for k, v := range fields {
+		if v != "" {
+			m[k] = v
+		}
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, target)
+}
+func sameImportFields(a, b any, fields []exportField) bool {
+	ma, mb := objectMap(a), objectMap(b)
+	for _, f := range fields {
+		if fmt.Sprint(ma[f.Key]) != fmt.Sprint(mb[f.Key]) {
+			return false
+		}
+	}
+	return true
+}
 func (s *Server) commitImport(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.requireImport(w, r)
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 12<<20)
-	var input struct {
-		Projects   []Project     `json:"projects"`
-		Milestones [][]Milestone `json:"milestones"`
-		ReplaceAll bool          `json:"replaceAll"`
+	var in struct {
+		Items []ImportRow `json:"items"`
 	}
-	if decode(r, &input) != nil || len(input.Projects) == 0 || len(input.Projects) > 5000 {
+	r.Body = http.MaxBytesReader(w, r.Body, 12<<20)
+	if decode(r, &in) != nil || len(in.Items) == 0 || len(in.Items) > 5000 {
 		badRequest(w, "导入数量须为1至5000条")
 		return
-	}
-	seen := map[string]bool{}
-	if input.Milestones != nil && len(input.Milestones) != len(input.Projects) {
-		badRequest(w, "节点计划数量必须与项目数量一致")
-		return
-	}
-	if input.Milestones == nil {
-		input.Milestones = make([][]Milestone, len(input.Projects))
-		for i, p := range input.Projects {
-			input.Milestones[i] = lifecycleMilestones(p)
-		}
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	for i := range input.Projects {
-		p := &input.Projects[i]
-		manager, err := s.resolveManager(p.ManagerID)
-		if err != nil {
-			badRequest(w, fmt.Sprintf("第%d条：%s", i+1, err))
-			return
-		}
-		p.ManagerID = manager
-		if err := validateProject(p); err != nil {
-			badRequest(w, fmt.Sprintf("第%d条：%s", i+1, err))
-			return
-		}
-		if err := validateLifecycle(*p, input.Milestones[i]); err != nil {
-			badRequest(w, fmt.Sprintf("第%d条：%s", i+1, err))
-			return
-		}
-		key := p.ProjectName
-		if seen[key] {
-			badRequest(w, "项目名称重复："+p.ProjectName)
-			return
-		}
-		seen[key] = true
-		p.CreatedBy = u.ID
-		p.UpdatedBy = u.ID
-		p.CreatedAt = now
-		p.UpdatedAt = now
-		p.Version = 1
-		p.ID = "p-" + token()
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -434,44 +445,448 @@ func (s *Server) commitImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	if input.ReplaceAll {
-		badRequest(w, "不提供重新初始化或覆盖导入")
+	result, err := s.applyImport(tx, in.Items, u.ID)
+	if err != nil {
+		if strings.Contains(err.Error(), "已更新") || strings.Contains(err.Error(), "版本") {
+			conflict(w, err.Error())
+		} else {
+			badRequest(w, err.Error())
+		}
 		return
-	}
-
-	for i, p := range input.Projects {
-		if err = checkProjectName(tx, p.ProjectName, ""); err != nil {
-			conflict(w, "项目名称重名："+p.ProjectName+"，整批已回滚")
-			return
-		}
-		if _, err = insertProjectRecord(tx, p); err != nil {
-			if strings.Contains(err.Error(), "UNIQUE") {
-				conflict(w, "同名同申报成功日期项目已存在："+p.ProjectName+"，本次导入已回滚")
-				return
-			}
-			internal(w, err)
-			return
-		}
-		if err = insertAudit(tx, p.ProjectName, "project", p.ProjectName, "import", u.ID, nil, p); err != nil {
-			internal(w, err)
-			return
-		}
-		if _, err = tx.Exec("INSERT INTO project_workflow_initializations(project_id) VALUES(?)", p.ID); err != nil {
-			internal(w, err)
-			return
-		}
-		if err = importProjectTags(tx, p, u.ID, now); err != nil {
-			internal(w, err)
-			return
-		}
-		if err = insertLifecycle(tx, p, input.Milestones[i], u.ID, now); err != nil {
-			internal(w, err)
-			return
-		}
 	}
 	if err = tx.Commit(); err != nil {
 		internal(w, err)
 		return
 	}
-	jsonOut(w, 200, map[string]any{"imported": len(input.Projects)})
+	jsonOut(w, 200, result)
+}
+func (s *Server) applyImport(tx *sql.Tx, items []ImportRow, operator string) (map[string]int, error) {
+	result := map[string]int{"imported": 0, "created": 0, "unchanged": 0}
+	originals := map[string]Project{}
+	changedProjects := map[string]bool{}
+	now := nowRFC()
+	for _, item := range items {
+		fail := func(message string) (map[string]int, error) {
+			return result, rowImportError(item, fmt.Errorf("%s", message))
+		}
+		if len(item.Errors) > 0 {
+			return fail("预检存在错误，不能写入")
+		}
+		fields := importFields(item.Sheet)
+		if fields == nil {
+			return fail("导入模块无效")
+		}
+		allowed := map[string]bool{}
+		for _, f := range fields {
+			allowed[f.Key] = true
+		}
+		for k := range item.Fields {
+			if !allowed[k] {
+				return fail("导入字段无效：" + k)
+			}
+		}
+		kind := map[string]string{"本单位课题": "topic", "资金要求与使用": "funding", "成果要求与进展": "outcome"}[item.Sheet]
+		if kind != "" && (item.Record == nil || item.Record.Kind != kind || item.Issue != nil || item.Progress != nil) {
+			return fail("模块内容不匹配")
+		}
+		if item.Sheet == "问题清单" && (item.Issue == nil || item.Record != nil || item.Progress != nil) {
+			return fail("问题内容无效")
+		}
+		if item.Sheet == "跟进记录" && (item.Progress == nil || item.Record != nil || item.Issue != nil) {
+			return fail("跟进内容无效")
+		}
+		if (item.Sheet == "基本信息" || item.Sheet == "时间信息" || item.Sheet == "项目台账") && (item.Record != nil || item.Issue != nil || item.Progress != nil) {
+			return fail("项目内容无效")
+		}
+		id := item.Project.ID
+		if id == "" {
+			return fail("项目ID缺失，请重新预检")
+		}
+		if old, ok := originals[id]; ok {
+			if item.Project.Version != old.Version {
+				return fail("同一项目版本不一致")
+			}
+			continue
+		}
+		p, err := projectByID(tx, id)
+		if err == sql.ErrNoRows {
+			if item.Exists || item.Project.Version != 0 {
+				return fail("项目已删除")
+			}
+			p = Project{ID: id, ProjectName: item.Project.ProjectName, ProjectStatus: "申报中"}
+			for _, other := range items {
+				if other.Project.ID == id && (other.Sheet == "基本信息" || other.Sheet == "时间信息" || other.Sheet == "项目台账") {
+					p, err = applyProjectFields(p, other.Fields)
+					if err != nil {
+						return result, rowImportError(other, err)
+					}
+				}
+			}
+			if err = validateProject(&p); err != nil {
+				return result, rowImportError(item, err)
+			}
+			if err = s.validateProjectStatus(p.ProjectStatus); err != nil {
+				return result, rowImportError(item, err)
+			}
+			p.ManagerID, err = s.resolveManager("")
+			if err != nil {
+				return result, err
+			}
+			p.Version = 1
+			p.CreatedBy = operator
+			p.UpdatedBy = operator
+			p.CreatedAt = now
+			p.UpdatedAt = now
+			if _, err = insertProjectRecord(tx, p); err != nil {
+				return result, rowImportError(item, err)
+			}
+			if _, err = tx.Exec("INSERT INTO project_workflow_initializations(project_id) VALUES(?)", id); err != nil {
+				return result, err
+			}
+			if err = writeStatusHistory(tx, p, p.ProjectStatus, todayBusiness(), "导入建档", operator); err != nil {
+				return result, err
+			}
+			if err = insertAudit(tx, p.ProjectName, "project", id, "import", operator, nil, p); err != nil {
+				return result, err
+			}
+			result["created"]++
+			originals[id] = item.Project
+		} else if err != nil {
+			return result, err
+		} else {
+			if p.Version != item.Project.Version {
+				return fail("预检后项目已更新，请重新预检")
+			}
+			originals[id] = p
+		}
+	}
+	// Dependency order is explicit: projects, topics, issues, then linked progress.
+	ordered := []ImportRow{}
+	for _, sheet := range []string{"项目台账", "基本信息", "时间信息", "本单位课题", "资金要求与使用", "成果要求与进展", "问题清单", "跟进记录"} {
+		for _, item := range items {
+			if item.Sheet == sheet {
+				ordered = append(ordered, item)
+			}
+		}
+	}
+	for _, item := range ordered {
+		p, err := projectByID(tx, item.Project.ID)
+		if err != nil {
+			return result, err
+		}
+		changedRow := true
+		if item.Record != nil {
+			v := *item.Record
+			all, readErr := fetchModuleRecords(tx, p.ID)
+			err = readErr
+			if err != nil {
+				return result, err
+			}
+			var old *ModuleRecord
+			for _, candidate := range all {
+				if candidate.ID == v.ID && (old == nil || candidate.Version > old.Version) {
+					copy := candidate
+					old = &copy
+				}
+			}
+			if old != nil {
+				if old.Kind != v.Kind || old.Version != v.Version || old.TopicID != v.TopicID {
+					return result, rowImportError(item, fmt.Errorf("明细已更新或关联被修改"))
+				}
+				v = *old
+			} else {
+				if v.Version != 0 {
+					return result, rowImportError(item, fmt.Errorf("明细不存在"))
+				}
+				v = ModuleRecord{ID: v.ID, Kind: v.Kind, TopicID: v.TopicID}
+			}
+			err = applyImportValues(&v, item.Fields)
+			if err == nil {
+				err = validateModuleRecord(v)
+			}
+			if err != nil {
+				return result, rowImportError(item, err)
+			}
+			if old != nil && sameImportFields(*old, v, importFields(item.Sheet)) {
+				changedRow = false
+			} else {
+				// An exact duplicate without a stable ID is an unchanged row, never another snapshot.
+				if old == nil {
+					for _, candidate := range currentModuleRecords(all, todayBusiness()) {
+						if candidate.Kind == v.Kind && candidate.TopicID == v.TopicID && sameImportFields(candidate, v, importFields(item.Sheet)) {
+							changedRow = false
+							break
+						}
+					}
+				}
+				if changedRow {
+					_, err = saveModule(tx, p, v, operator)
+				}
+			}
+		} else if item.Issue != nil {
+			input := *item.Issue
+			v := ProjectIssue{ProjectID: p.ID, Status: "未解决", NodeID: input.NodeID, TopicID: input.TopicID}
+			var old *ProjectIssue
+			if input.ID != 0 {
+				previous, e := activityIssue(tx, p.ID, input.ID)
+				if e != nil {
+					return result, rowImportError(item, e)
+				}
+				if previous.Version != input.Version {
+					return result, rowImportError(item, fmt.Errorf("问题已更新"))
+				}
+				old = &previous
+				v = previous
+				if input.NodeID != nil {
+					v.NodeID = input.NodeID
+				}
+				if input.TopicID != "" {
+					v.TopicID = input.TopicID
+				}
+			}
+			err = applyImportValues(&v, item.Fields)
+			if err == nil {
+				err = validateIssue(tx, v)
+			}
+			if err == nil && v.Status == "已解决" && (old == nil || old.Status != v.Status || old.Resolution != v.Resolution || old.ActualResolveDate != v.ActualResolveDate) {
+				err = fmt.Errorf("请通过问题跟进记录解决问题")
+			}
+			if err == nil && old != nil && sameImportFields(*old, v, issueFields) && jsonString(old.NodeID) == jsonString(v.NodeID) && old.TopicID == v.TopicID {
+				changedRow = false
+			}
+			if err == nil && old == nil {
+				activity, e := fetchActivity(tx, p.ID)
+				if e != nil {
+					return result, e
+				}
+				for _, candidate := range activity.Issues {
+					if sameImportFields(candidate, v, issueFields) && jsonString(candidate.NodeID) == jsonString(v.NodeID) && candidate.TopicID == v.TopicID {
+						changedRow = false
+						break
+					}
+				}
+			}
+			if err == nil && changedRow {
+				v.UpdatedBy = operator
+				v.UpdatedAt = now
+				expected := int64(0)
+				if old != nil {
+					expected = old.Version
+					v.Version++
+				} else {
+					v.Version = 1
+					v.CreatedBy = operator
+					v.CreatedAt = now
+				}
+				err = storeIssue(tx, &v, expected)
+				if err == nil {
+					err = insertAudit(tx, p.ProjectName, "issue", strconv.FormatInt(v.ID, 10), "import", operator, old, v)
+				}
+			}
+		} else if item.Progress != nil {
+			input := *item.Progress
+			v := ProgressRecord{ProjectID: p.ID, NodeID: input.NodeID, IssueID: input.IssueID}
+			if input.ID != 0 {
+				all, e := fetchProgress(tx, p.ID)
+				if e != nil {
+					return result, e
+				}
+				found := false
+				for _, old := range all {
+					if old.ID == input.ID {
+						if old.Version != input.Version {
+							return result, rowImportError(item, fmt.Errorf("跟进记录已更新"))
+						}
+						v = old
+						found = true
+					}
+				}
+				if !found {
+					return result, rowImportError(item, fmt.Errorf("跟进记录不存在"))
+				}
+				if input.NodeID != nil {
+					v.NodeID = input.NodeID
+				}
+				if input.IssueID != nil {
+					v.IssueID = input.IssueID
+				}
+			}
+			old := v
+			err = applyImportValues(&v, item.Fields)
+			if validDate(v.RecordedAt, true) {
+				v.RecordedAt += "T09:00:00+08:00"
+			}
+			if err == nil {
+				err = validProgress(&v)
+			}
+			if err == nil && strings.TrimSpace(v.CurrentSituation) == "" {
+				err = fmt.Errorf("进展内容必填")
+			}
+			if err == nil && input.ID != 0 && sameImportFields(old, v, progressFields) && jsonString(old.NodeID) == jsonString(v.NodeID) && jsonString(old.IssueID) == jsonString(v.IssueID) {
+				changedRow = false
+			}
+			if err == nil && input.ID == 0 {
+				records, e := fetchProgress(tx, p.ID)
+				if e != nil {
+					return result, e
+				}
+				for _, candidate := range records {
+					if sameImportFields(candidate, v, progressFields) && jsonString(candidate.NodeID) == jsonString(v.NodeID) && jsonString(candidate.IssueID) == jsonString(v.IssueID) {
+						changedRow = false
+						break
+					}
+				}
+			}
+			if err == nil && changedRow {
+				err = importProgress(tx, p, v, operator, now)
+			}
+		} else {
+			old := p
+			p, err = applyProjectFields(p, item.Fields)
+			if err == nil {
+				err = s.validateProjectStatus(p.ProjectStatus)
+			}
+			if err == nil && item.Fields["tags"] != "" {
+				before, e := readProjectTags(tx, p.ID)
+				if e != nil {
+					return result, e
+				}
+				names := strings.FieldsFunc(item.Fields["tags"], func(r rune) bool { return r == ';' || r == '；' || r == ',' || r == '，' || r == '\n' })
+				err = replaceTags(tx, p.ID, names)
+				after, e := readProjectTags(tx, p.ID)
+				if e != nil {
+					return result, e
+				}
+				changedRow = jsonString(before) != jsonString(after)
+			} else {
+				changedRow = false
+			}
+			changedRow = changedRow || !sameImportFields(old, p, importFields(item.Sheet))
+			if err == nil && changedRow {
+				if p.ProjectStatus != old.ProjectStatus {
+					err = writeStatusHistory(tx, p, p.ProjectStatus, todayBusiness(), "导入更新", operator)
+				}
+				if err == nil {
+					err = syncStandardPlanDates(tx, p, operator, now)
+				}
+				if err == nil {
+					_, err = updateProjectRecord(tx, p, p.Version)
+				}
+				if err == nil {
+					err = insertAudit(tx, p.ProjectName, "project", p.ID, "import", operator, old, p)
+				}
+			}
+		}
+		if err != nil {
+			return result, rowImportError(item, err)
+		}
+		if changedRow {
+			changedProjects[p.ID] = true
+			result["imported"]++
+		} else {
+			result["unchanged"]++
+		}
+	}
+	for id := range changedProjects {
+		if _, err := tx.Exec("UPDATE projects SET version=version+1,updated_by=?,updated_at=? WHERE project_id=?", operator, now, id); err != nil {
+			return result, err
+		}
+	}
+	for id := range originals {
+		p, err := projectByID(tx, id)
+		if err != nil {
+			return result, err
+		}
+		if err = autoInitializeAcceptedProject(tx, p, operator, now); err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+func importProgress(tx *sql.Tx, p Project, v ProgressRecord, operator, now string) error {
+	if strings.TrimSpace(v.CurrentSituation) == "" {
+		return fmt.Errorf("进展内容必填")
+	}
+	if e := validProgress(&v); e != nil {
+		return e
+	}
+	if e := activityNode(tx, p.ID, v.NodeID); e != nil {
+		return e
+	}
+	if v.IssueID != nil {
+		issue, e := activityIssue(tx, p.ID, *v.IssueID)
+		if e != nil {
+			return e
+		}
+		if v.RecordedAt[:10] < issue.RaisedDate {
+			return fmt.Errorf("跟进日期不能早于问题提出日期")
+		}
+	}
+	v.ProjectID = p.ID
+	v.UpdatedBy = operator
+	v.UpdatedAt = now
+	if v.ID == 0 {
+		v.Version = 1
+		v.CreatedBy = operator
+		v.CreatedAt = now
+		res, e := tx.Exec("INSERT INTO project_progress_records(project_id,recorded_at,current_situation,action_taken,action_result,next_plan,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,1)", p.ID, v.RecordedAt, v.CurrentSituation, v.ActionTaken, v.ActionResult, v.NextPlan, operator, now, operator, now)
+		if e != nil {
+			return e
+		}
+		v.ID, e = res.LastInsertId()
+		if e != nil {
+			return e
+		}
+	} else {
+		old, e := scanProgress(tx.QueryRow("SELECT "+progressCols+" FROM project_progress_records WHERE id=? AND project_id=?", v.ID, p.ID))
+		if e != nil {
+			return e
+		}
+		if old.Version != v.Version {
+			return fmt.Errorf("跟进记录已更新")
+		}
+		var originalIssue *int64
+		e = tx.QueryRow("SELECT issue_id FROM progress_links WHERE record_id=?", v.ID).Scan(&originalIssue)
+		if e != nil && e != sql.ErrNoRows {
+			return e
+		}
+		if originalIssue != nil && (v.IssueID == nil || *v.IssueID != *originalIssue) {
+			return fmt.Errorf("不能更换已有问题关联")
+		}
+		if _, e = tx.Exec("UPDATE project_progress_records SET recorded_at=?,current_situation=?,action_taken=?,action_result=?,next_plan=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?", v.RecordedAt, v.CurrentSituation, v.ActionTaken, v.ActionResult, v.NextPlan, operator, now, v.ID, v.Version); e != nil {
+			return e
+		}
+		v.Version++
+		v.CreatedBy = old.CreatedBy
+		v.CreatedAt = old.CreatedAt
+		if v.IssueID != nil {
+			issue, err := activityIssue(tx, p.ID, *v.IssueID)
+			if err != nil {
+				return err
+			}
+			if issue.Status == "已解决" && issue.ResolutionRecordID == v.ID {
+				if v.RecordedAt[:10] > issue.ActualResolveDate {
+					return fmt.Errorf("解决记录的业务日期不能晚于实际解决日期")
+				}
+				before := issue
+				issue.Resolution = v.ActionResult
+				issue.Version++
+				issue.UpdatedBy = operator
+				issue.UpdatedAt = now
+				if err = validateIssue(tx, issue); err != nil {
+					return err
+				}
+				if err = storeIssue(tx, &issue, before.Version); err != nil {
+					return err
+				}
+				if err = insertAudit(tx, p.ProjectName, "issue", strconv.FormatInt(issue.ID, 10), "import", operator, before, issue); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if _, e := tx.Exec("INSERT INTO progress_links(record_id,node_id,issue_id) VALUES(?,?,?) ON CONFLICT(record_id) DO UPDATE SET node_id=excluded.node_id,issue_id=excluded.issue_id", v.ID, v.NodeID, v.IssueID); e != nil {
+		return e
+	}
+	return insertAudit(tx, p.ProjectName, "progress", strconv.FormatInt(v.ID, 10), "import", operator, nil, v)
 }

@@ -12,7 +12,7 @@ defineEmits<{ edit: [record: ProgressRecord]; issue: [issue: ProjectIssue]; node
       <article>
         <header><div class="record-links"><button v-if="!hideNode && record.nodeId && nodes.some(n => n.id === record.nodeId)" @click="$emit('node', record.nodeId)">{{ nodes.find(n => n.id === record.nodeId)?.name }}</button><template v-for="issue in issues.filter(i => i.id === record.issueId)" :key="issue.id"><button class="issue-link" @click="$emit('issue', issue)">{{ issue.status === '已解决' ? '✓' : '!' }} {{ issue.description }}</button></template></div><button class="edit-record" @click="$emit('edit', record)">编辑</button></header>
         <p class="record-situation">{{ record.currentSituation }}</p>
-        <dl><div v-if="record.actionsTaken"><dt>管理手段</dt><dd>{{ record.actionsTaken }}</dd></div><div v-if="record.actionResult"><dt>管理结果</dt><dd>{{ record.actionResult }}</dd></div><div v-if="record.nextPlan"><dt>下一步计划</dt><dd>{{ record.nextPlan }}</dd></div><div v-if="record.riskDescription"><dt>原记录风险说明</dt><dd>{{ record.riskDescription }}</dd></div></dl>
+        <dl><div v-if="record.actionsTaken"><dt>管理手段</dt><dd>{{ record.actionsTaken }}</dd></div><div v-if="record.actionResult"><dt>管理结果</dt><dd>{{ record.actionResult }}</dd></div><div v-if="record.nextPlan"><dt>下一步计划</dt><dd>{{ record.nextPlan }}</dd></div></dl>
         <small v-if="record.updatedBy">维护人 {{ record.updatedBy }}<template v-if="record.updatedAt"> · {{ record.updatedAt.slice(0, 16).replace('T', ' ') }}</template></small>
       </article>
     </li>

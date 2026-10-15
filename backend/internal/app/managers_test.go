@@ -18,7 +18,7 @@ func TestManagerAccountIsDistinctFromOwner(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 	envelope(t, w, &p)
-	stored, err := s.getProject(p.ProjectName, p.SuccessDate)
+	stored, err := s.getProject(p.ProjectName)
 	if err != nil || stored.ManagerID != "u-liujingwen" || stored.Owner != "公司负责人" {
 		t.Fatal(stored, err)
 	}

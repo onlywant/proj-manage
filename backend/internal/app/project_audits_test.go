@@ -12,7 +12,7 @@ func TestProjectIdentityAndImmutableAudit(t *testing.T) {
 	if p.ID == "" {
 		t.Fatal("system ID missing")
 	}
-	w := call(t, s, "POST", "/api/project/rename", token, map[string]any{"projectName": p.ProjectName, "successDate": p.SuccessDate, "newProjectName": "改名后", "version": p.Version})
+	w := call(t, s, "PUT", "/api/project?projectId="+p.ID, token, map[string]any{"projectName": "改名后", "version": p.Version})
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
@@ -37,7 +37,7 @@ func TestProjectIdentityAndImmutableAudit(t *testing.T) {
 	w = call(t, s, "GET", "/api/project/audits?projectId="+url.QueryEscape(p.ID), token, nil)
 	var logs []AuditEntry
 	envelope(t, w, &logs)
-	if len(logs) != 5 || logs[0].Operator != "admin" || len(logs[0].Changes) == 0 {
+	if len(logs) != 2 || logs[0].Operator != "admin" || len(logs[0].Changes) == 0 {
 		t.Fatal(logs)
 	}
 }

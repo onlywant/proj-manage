@@ -4,752 +4,516 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/shopspring/decimal"
 	"net/http"
-	"net/url"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const projectColumns = `project_name,project_no,region,source,type,specific_type,project_year,responsible_department,owner,lead_participating_units,total_funding,company_total_funding,planned_start_date,planned_end_date,success_date,role,internal_support_department,external_support_department,supervising_unit,archived,created_by,created_at,updated_by,updated_at,version,project_classification,wbs,application_date,acceptance_date,project_status,lead_unit,principal_investigator,topic_lead_unit,topic_leader,undertaking_company,technical_direction,introduction,research_content,management_agency,national_funding,self_funding,matching_funding,company_national_funding,company_self_funding,company_matching_funding,has_matching,health_status,health_reason,manager_id,project_id,serial_no,matching_unit,notes,reporting_date,decision_date,confidentiality_date,establishment_date,start_date,planned_midterm_date,actual_midterm_date,actual_end_date,choke_point,broad_impact`
-
 type scanner interface{ Scan(...any) error }
-
-func checkProjectName(tx *sql.Tx, name, excludeID string) error {
-	var count int
-	if err := tx.QueryRow("SELECT COUNT(*) FROM projects WHERE project_name=? AND project_id<>?", name, excludeID).Scan(&count); err != nil {
-		return err
-	}
-	if count > 0 {
-		return fmt.Errorf("项目名称已存在")
-	}
-	return nil
+type projectExecer interface {
+	Exec(string, ...any) (sql.Result, error)
 }
+type mapQuery interface{ Get(string) string }
 
 func scanProject(row scanner) (Project, error) {
 	var p Project
-	err := row.Scan(&p.ProjectName, &p.ProjectNo, &p.Region, &p.Source, &p.Type, &p.SpecificType, &p.ProjectYear, &p.ResponsibleDepartment, &p.Owner, &p.LeadParticipatingUnits, &p.TotalFunding, &p.CompanyTotalFunding, &p.PlannedStartDate, &p.PlannedEndDate, &p.SuccessDate, &p.Role, &p.InternalSupportDepartment, &p.ExternalSupportDepartment, &p.SupervisingUnit, &p.Archived, &p.CreatedBy, &p.CreatedAt, &p.UpdatedBy, &p.UpdatedAt, &p.Version, &p.ProjectClassification, &p.WBS, &p.ApplicationDate, &p.AcceptanceDate, &p.ProjectStatus, &p.LeadUnit, &p.PrincipalInvestigator, &p.TopicLeadUnit, &p.TopicLeader, &p.UndertakingCompany, &p.TechnicalDirection, &p.Introduction, &p.ResearchContent, &p.ManagementAgency, &p.NationalFunding, &p.SelfFunding, &p.MatchingFunding, &p.CompanyNationalFunding, &p.CompanySelfFunding, &p.CompanyMatchingFunding, &p.HasMatching, &p.HealthStatus, &p.HealthReason, &p.ManagerID, &p.ID, &p.SerialNo, &p.MatchingUnit, &p.Notes, &p.ReportingDate, &p.DecisionDate, &p.ConfidentialityDate, &p.EstablishmentDate, &p.StartDate, &p.PlannedMidtermDate, &p.ActualMidtermDate, &p.ActualEndDate, &p.ChokePoint, &p.BroadImpact)
+	v := reflect.ValueOf(&p).Elem()
+	args := []any{}
+	for _, i := range projectFields {
+		args = append(args, v.Field(i).Addr().Interface())
+	}
+	err := row.Scan(args...)
 	return p, err
 }
-func (s *Server) getProject(name string, dates ...string) (Project, error) {
-	date, err := s.resolveProjectDate(name, dates...)
-	if err != nil {
-		return Project{}, err
-	}
-	return scanProject(s.db.QueryRow("SELECT "+projectColumns+" FROM projects WHERE project_name=? AND ? IS NOT NULL", name, date))
+func (s *Server) getProject(name string) (Project, error) {
+	return scanProject(s.db.QueryRow("SELECT "+projectColumns+" FROM projects WHERE project_name=?", name))
 }
-func validDate(value string, required bool) bool {
-	if value == "" {
+func validDate(v string, required bool) bool {
+	if v == "" {
 		return !required
 	}
-	_, err := time.Parse("2006-01-02", value)
-	return err == nil
+	t, e := time.Parse("2006-01-02", v)
+	return e == nil && t.Format("2006-01-02") == v
 }
 func validateProject(p *Project) error {
-	p.SuccessDate = strings.TrimSpace(p.SuccessDate)
-	if !validSuccessDate(p.SuccessDate) {
-		return fmt.Errorf("申报成功日期格式须为 YYYY-MM-DD 或留空")
-	}
 	p.ProjectName = strings.TrimSpace(p.ProjectName)
-	if p.ProjectName == "" {
-		return fmt.Errorf("项目名称不能为空")
+	if p.ProjectName == "" || len([]rune(p.ProjectName)) > 300 {
+		return fmt.Errorf("项目名称必填且最多300字")
 	}
-	if p.ProjectYear < 0 || p.ProjectYear > 2200 {
-		return fmt.Errorf("项目年份必须有效")
+	if p.ProjectYear != 0 && (p.ProjectYear < 1900 || p.ProjectYear > 2200) {
+		return fmt.Errorf("项目年份须为1900至2200或留空")
 	}
-	if err := validateExtraDates(*p); err != nil {
-		return err
+	today := time.Now().In(exportZone).Format("2006-01-02")
+	v := reflect.ValueOf(p).Elem()
+	t := v.Type()
+	for i := 0; i < v.NumField(); i++ {
+		field := t.Field(i).Name
+		if strings.HasSuffix(field, "Date") {
+			raw := v.Field(i).String()
+			if !validDate(raw, false) {
+				return fmt.Errorf("%s日期无效", field)
+			}
+			if !strings.HasPrefix(field, "Planned") && raw > today {
+				return fmt.Errorf("实际日期不能晚于今天")
+			}
+		}
 	}
-	if err := validateLedger(p); err != nil {
-		return err
+	for _, amount := range []*string{&p.TotalFunding, &p.NationalFunding, &p.SelfFunding, &p.MatchingFunding} {
+		*amount = strings.TrimSpace(*amount)
+		if *amount != "" {
+			d, e := decimal.NewFromString(*amount)
+			if e != nil || d.IsNegative() || d.Exponent() < -6 || d.GreaterThan(decimal.NewFromInt(999999999999999)) {
+				return fmt.Errorf("资金金额须为非负万元数，最多六位小数")
+			}
+			*amount = d.String()
+		}
 	}
-	if !validDate(p.PlannedStartDate, false) || !validDate(p.PlannedEndDate, false) {
-		return fmt.Errorf("日期格式必须为 YYYY-MM-DD")
-	}
-	if p.PlannedStartDate != "" && p.PlannedEndDate != "" && p.PlannedStartDate > p.PlannedEndDate {
-		return fmt.Errorf("计划开始日期不能晚于结束日期")
+	if p.HasMatching != "" && p.HasMatching != "是" && p.HasMatching != "否" {
+		return fmt.Errorf("是否有国网配套须为是、否或留空")
 	}
 	return nil
 }
-
+func (s *Server) validateProjectStatus(status string) error {
+	return validateProjectStatus(status)
+}
+func insertProjectRecord(db projectExecer, p Project) (sql.Result, error) {
+	v := reflect.ValueOf(p)
+	args := []any{}
+	for _, i := range projectFields {
+		args = append(args, v.Field(i).Interface())
+	}
+	return db.Exec("INSERT INTO projects("+projectColumns+") VALUES("+strings.TrimRight(strings.Repeat("?,", len(args)), ",")+")", args...)
+}
+func insertProject(db projectExecer, p Project) (sql.Result, error) {
+	res, e := insertProjectRecord(db, p)
+	if e == nil {
+		e = initializeWorkflow(db, p)
+	}
+	return res, e
+}
+func updateProjectRecord(db projectExecer, p Project, expected int64) (sql.Result, error) {
+	v := reflect.ValueOf(p)
+	sets := []string{}
+	args := []any{}
+	for j, i := range projectFields {
+		if projectColumnNames[j] == "project_id" {
+			continue
+		}
+		sets = append(sets, projectColumnNames[j]+"=?")
+		args = append(args, v.Field(i).Interface())
+	}
+	args = append(args, p.ID, expected)
+	return db.Exec("UPDATE projects SET "+strings.Join(sets, ",")+" WHERE project_id=? AND version=?", args...)
+}
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
-	u, ok := s.require(w, r, "admin", "user")
+	u, ok := s.require(w, r)
 	if !ok {
 		return
 	}
 	var p Project
 	if decode(r, &p) != nil {
-		badRequest(w, "请求格式错误")
+		badRequest(w, "项目数据无效")
 		return
 	}
-	if err := validateProject(&p); err != nil {
-		badRequest(w, err.Error())
+	if e := validateProject(&p); e != nil {
+		badRequest(w, e.Error())
 		return
 	}
-	p.ProjectStatus = calculatedProjectStatus(p, lifecycleMilestones(p), time.Now().Format("2006-01-02"))
-	if p.ProjectStatus == "待申报决策" && p.SuccessDate == "" {
+	if p.ProjectStatus == "" {
 		p.ProjectStatus = "申报中"
 	}
-	manager, managerErr := s.resolveManager(p.ManagerID)
-	if managerErr != nil {
-		badRequest(w, managerErr.Error())
+	if e := s.validateProjectStatus(p.ProjectStatus); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	manager, e := s.resolveManager(p.ManagerID)
+	if e != nil {
+		badRequest(w, e.Error())
 		return
 	}
 	p.ManagerID = manager
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	p.CreatedBy = u.ID
-	p.CreatedAt = now
-	p.UpdatedBy = u.ID
-	p.UpdatedAt = now
-	p.Version = 1
 	p.ID = "p-" + token()
-	tx, err := s.db.Begin()
-	if err != nil {
-		internal(w, err)
+	p.CreatedBy = u.ID
+	p.UpdatedBy = u.ID
+	p.CreatedAt = nowRFC()
+	p.UpdatedAt = p.CreatedAt
+	p.Version = 1
+	tx, e := s.db.Begin()
+	if e != nil {
+		internal(w, e)
 		return
 	}
 	defer tx.Rollback()
-	if err = checkProjectName(tx, p.ProjectName, ""); err != nil {
-		conflict(w, err.Error())
+	if _, e = insertProject(tx, p); e != nil {
+		writeConstraint(w, e)
 		return
 	}
-	_, err = insertProject(tx, p)
-	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
-			conflict(w, "同名同申报成功日期项目已存在")
-		} else {
-			internal(w, err)
-		}
-		return
+	if e = writeStatusHistory(tx, p, p.ProjectStatus, todayBusiness(), "建档", u.ID); e == nil {
+		e = insertAudit(tx, p.ProjectName, "project", p.ID, "create", u.ID, nil, p)
 	}
-	if err = insertAudit(tx, p.ProjectName, "project", p.ProjectName, "create", u.ID, nil, p); err != nil {
-		internal(w, err)
-		return
+	if e == nil {
+		e = tx.Commit()
 	}
-	if err = insertLifecycle(tx, p, lifecycleMilestones(p), u.ID, now); err != nil {
-		internal(w, err)
-		return
-	}
-	if err = tx.Commit(); err != nil {
-		internal(w, err)
+	if e != nil {
+		internal(w, e)
 		return
 	}
 	jsonOut(w, 201, p)
 }
-
 func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
-	u, ok := s.require(w, r, "admin", "user")
-	if !ok {
-		return
-	}
-	original := strings.TrimSpace(r.URL.Query().Get("projectName"))
-	if original == "" {
-		badRequest(w, "projectName 不能为空")
-		return
-	}
-	var p Project
-	if decode(r, &p) != nil {
-		badRequest(w, "请求格式错误")
-		return
-	}
-	if p.ProjectName == "" {
-		p.ProjectName = original
-	}
-	if err := validateProject(&p); err != nil {
-		badRequest(w, err.Error())
-		return
-	}
-	old, err := s.getProject(original, requestProjectDate(r))
-	if err == sql.ErrNoRows {
+	u, _ := s.auth(r)
+	old, e := projectByID(s.db, r.URL.Query().Get("projectId"))
+	if e != nil {
 		notFound(w, "项目不存在")
 		return
 	}
-	if err != nil {
-		internal(w, err)
+	var patch map[string]json.RawMessage
+	if decode(r, &patch) != nil {
+		badRequest(w, "项目数据无效")
 		return
 	}
-	p.ProjectStatus = old.ProjectStatus
-	if p.ManagerID != old.ManagerID {
-		manager, managerErr := s.resolveManager(p.ManagerID)
-		if managerErr != nil {
-			badRequest(w, managerErr.Error())
-			return
+	raw, _ := json.Marshal(old)
+	base := map[string]json.RawMessage{}
+	_ = json.Unmarshal(raw, &base)
+	for k, v := range patch {
+		if k != "projectId" && k != "createdAt" && k != "createdBy" && k != "tags" {
+			base[k] = v
 		}
-		p.ManagerID = manager
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	tx, err := s.db.Begin()
-	if err != nil {
-		internal(w, err)
+	raw, _ = json.Marshal(base)
+	var p Project
+	if e = json.Unmarshal(raw, &p); e != nil {
+		badRequest(w, "项目数据无效")
+		return
+	}
+	if p.Version != old.Version {
+		conflict(w, "项目已更新，请刷新后重试")
+		return
+	}
+	if e = validateProject(&p); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	if e = s.validateProjectStatus(p.ProjectStatus); e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	p.ManagerID, e = s.resolveManager(p.ManagerID)
+	if e != nil {
+		badRequest(w, e.Error())
+		return
+	}
+	p.UpdatedBy = u.ID
+	p.UpdatedAt = nowRFC()
+	p.Version++
+	tx, e := s.db.Begin()
+	if e != nil {
+		internal(w, e)
 		return
 	}
 	defer tx.Rollback()
-	if p.ProjectName != old.ProjectName {
-		if err = checkProjectName(tx, p.ProjectName, old.ID); err != nil {
-			conflict(w, err.Error())
-			return
-		}
-	}
-	res, err := tx.Exec(`UPDATE projects SET manager_id=?,project_classification=?,wbs=?,application_date=?,acceptance_date=?,project_status=?,lead_unit=?,principal_investigator=?,topic_lead_unit=?,topic_leader=?,undertaking_company=?,technical_direction=?,introduction=?,research_content=?,management_agency=?,national_funding=?,self_funding=?,matching_funding=?,company_national_funding=?,company_self_funding=?,company_matching_funding=?,has_matching=?,health_status=?,health_reason=?,project_name=?,project_no=?,region=?,source=?,type=?,specific_type=?,project_year=?,responsible_department=?,owner=?,lead_participating_units=?,total_funding=?,company_total_funding=?,planned_start_date=?,planned_end_date=?,success_date=?,role=?,internal_support_department=?,external_support_department=?,supervising_unit=?,archived=?,updated_by=?,updated_at=?,version=version+1 WHERE project_name=? AND ? IS NOT NULL AND version=?`, p.ManagerID, p.ProjectClassification, p.WBS, p.ApplicationDate, p.AcceptanceDate, p.ProjectStatus, p.LeadUnit, p.PrincipalInvestigator, p.TopicLeadUnit, p.TopicLeader, p.UndertakingCompany, p.TechnicalDirection, p.Introduction, p.ResearchContent, p.ManagementAgency, p.NationalFunding, p.SelfFunding, p.MatchingFunding, p.CompanyNationalFunding, p.CompanySelfFunding, p.CompanyMatchingFunding, p.HasMatching, p.HealthStatus, p.HealthReason, p.ProjectName, p.ProjectNo, p.Region, p.Source, p.Type, p.SpecificType, p.ProjectYear, p.ResponsibleDepartment, p.Owner, p.LeadParticipatingUnits, p.TotalFunding, p.CompanyTotalFunding, p.PlannedStartDate, p.PlannedEndDate, p.SuccessDate, p.Role, p.InternalSupportDepartment, p.ExternalSupportDepartment, p.SupervisingUnit, p.Archived, u.ID, now, original, old.SuccessDate, p.Version)
-	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
-			conflict(w, "同名同申报成功日期项目已存在")
-		} else {
-			internal(w, err)
-		}
+	res, e := updateProjectRecord(tx, p, old.Version)
+	if e != nil {
+		writeConstraint(w, e)
 		return
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		conflict(w, "项目已被其他用户修改，请刷新后重试")
+	if !changed(res) {
+		conflict(w, "项目已更新")
 		return
 	}
-	p.ID = old.ID
-	p.CreatedAt = old.CreatedAt
-	p.CreatedBy = old.CreatedBy
-	p.UpdatedAt = now
-	p.UpdatedBy = u.ID
-	p.Version++
-	if err = saveProjectExtras(tx, p); err != nil {
-		internal(w, err)
+	if p.ProjectStatus != old.ProjectStatus {
+		e = writeStatusHistory(tx, p, p.ProjectStatus, todayBusiness(), "手动修改", u.ID)
+	}
+	if e == nil {
+		e = syncStandardPlanDates(tx, p, u.ID, p.UpdatedAt)
+	}
+	if e == nil {
+		e = autoInitializeAcceptedProject(tx, p, u.ID, p.UpdatedAt)
+	}
+	if e == nil {
+		e = insertAudit(tx, p.ProjectName, "project", p.ID, "update", u.ID, old, p)
+	}
+	if e == nil {
+		e = tx.Commit()
+	}
+	if e != nil {
+		internal(w, e)
 		return
 	}
-	if err = insertAudit(tx, p.ProjectName, "project", p.ProjectName, "update", u.ID, old, p); err != nil {
-		internal(w, err)
-		return
-	}
-	if err = syncLifecyclePlan(tx, p, u.ID, now); err != nil {
-		internal(w, err)
-		return
-	}
-	if err = tx.Commit(); err != nil {
-		internal(w, err)
-		return
-	}
-	nodes, _ := s.fetchMilestones(p.ProjectName, p.SuccessDate)
-	p = s.businessProject(p, nodes, time.Now().Format("2006-01-02"))
+	p.Tags, _ = readProjectTags(s.db, p.ID)
 	jsonOut(w, 200, p)
 }
-
-func (s *Server) renameProject(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.require(w, r, "admin", "user"); !ok {
-		return
-	}
-	var q struct {
-		ProjectName    string `json:"projectName"`
-		SuccessDate    string `json:"successDate"`
-		NewProjectName string `json:"newProjectName"`
-		Version        int64  `json:"version"`
-	}
-	if decode(r, &q) != nil || !validSuccessDate(q.SuccessDate) {
-		badRequest(w, "请求格式错误")
-		return
-	}
-	p, err := s.getProject(strings.TrimSpace(q.ProjectName), q.SuccessDate)
-	if err == sql.ErrNoRows {
-		notFound(w, "项目不存在")
-		return
-	}
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	p.ProjectName = strings.TrimSpace(q.NewProjectName)
-	p.Version = q.Version
-	b, _ := json.Marshal(p)
-	r.Body = http.NoBody
-	clone := r.Clone(r.Context())
-	clone.URL.RawQuery = "projectName=" + url.QueryEscape(q.ProjectName) + "&successDate=" + url.QueryEscape(q.SuccessDate)
-	clone.Body = newJSONBody(b)
-	s.updateProject(w, clone)
-}
-
 func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.require(w, r, "admin")
 	if !ok {
 		return
 	}
-	d, configErr := s.businessConfig()
-	if configErr != nil {
-		internal(w, configErr)
-		return
-	}
-	if d.DeletePolicy != "cascade" {
-		badRequest(w, "删除关联数据处理规则尚未确认，请先维护删除配置")
-		return
-	}
-	name := strings.TrimSpace(r.URL.Query().Get("projectName"))
-	if name == "" {
-		badRequest(w, "projectName 不能为空")
-		return
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	defer tx.Rollback()
-	if err = auditProjectDeletion(tx, name, requestProjectDate(r), u.ID, "delete"); err == sql.ErrNoRows {
+	p, e := projectByID(s.db, r.URL.Query().Get("projectId"))
+	if e != nil {
 		notFound(w, "项目不存在")
 		return
-	} else if err != nil {
-		internal(w, err)
+	}
+	expected, _ := strconv.ParseInt(r.URL.Query().Get("version"), 10, 64)
+	if expected != p.Version {
+		conflict(w, "项目已更新")
 		return
 	}
-	version, parseErr := strconv.ParseInt(r.URL.Query().Get("version"), 10, 64)
-	if parseErr != nil || version <= 0 {
-		badRequest(w, "删除须提供当前项目版本")
-		return
-	}
-	res, err := tx.Exec("DELETE FROM projects WHERE project_name=? AND version=?", name, version)
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		conflict(w, "项目已更新，请刷新后再确认删除")
-		return
-	}
-	if err = tx.Commit(); err != nil {
-		internal(w, err)
-		return
-	}
-	jsonOut(w, 200, map[string]string{"status": "deleted"})
-}
-func (s *Server) clearProjects(w http.ResponseWriter, r *http.Request) {
-	u, ok := s.require(w, r, "admin")
-	if !ok {
-		return
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		internal(w, err)
+	tx, e := s.db.Begin()
+	if e != nil {
+		internal(w, e)
 		return
 	}
 	defer tx.Rollback()
-	if err = auditAllProjectDeletions(tx, u.ID, "clear_delete"); err != nil {
-		internal(w, err)
+	if e = insertAudit(tx, p.ProjectName, "project", p.ID, "delete", u.ID, p, nil); e != nil {
+		internal(w, e)
 		return
 	}
-	res, err := tx.Exec("DELETE FROM projects")
-	if err != nil {
-		internal(w, err)
+	res, e := tx.Exec("DELETE FROM projects WHERE project_id=? AND version=?", p.ID, expected)
+	if e != nil {
+		internal(w, e)
 		return
 	}
-	n, _ := res.RowsAffected()
-	if err = insertAudit(tx, "", "project", "*", "clear", u.ID, nil, map[string]int64{"deleted": n}); err != nil {
-		internal(w, err)
+	if !changed(res) {
+		conflict(w, "项目已更新")
 		return
 	}
-	if err = tx.Commit(); err != nil {
-		internal(w, err)
+	if e = tx.Commit(); e != nil {
+		internal(w, e)
 		return
 	}
-	jsonOut(w, 200, map[string]any{"status": "deleted", "deleted": n})
+	jsonOut(w, 200, nil)
 }
-
-type ProjectListItem struct {
-	OpenRisks          int              `json:"openRisks"`
-	AsOfDate           string           `json:"asOfDate"`
-	FundingEvaluations []Evaluation     `json:"fundingEvaluations"`
-	Funding            []FundingSummary `json:"funding"`
-	Health             HealthAssessment `json:"health"`
-	Project            Project          `json:"project"`
-	CurrentStatus      *StatusRecord    `json:"currentStatus"`
-	NextMilestone      *Milestone       `json:"nextMilestone"`
-	TimeProgress       *float64         `json:"timeProgress"`
-	FundingEvaluation  *Evaluation      `json:"fundingEvaluation"`
-	OutcomeEvaluations []Evaluation     `json:"outcomeEvaluations"`
-	milestones         []Milestone
+func writeStatusHistory(tx *sql.Tx, p Project, status, date, reason, operator string) error {
+	if err := validateProjectStatus(status); err != nil {
+		return err
+	}
+	_, e := tx.Exec("INSERT INTO project_status_history(project_id,status,effective_date,reason,operator,recorded_at) VALUES(?,?,?,?,?,?)", p.ID, status, date, reason, operator, nowRFC())
+	return e
 }
-
+func projectAt(db businessReader, p Project, asOf string) (Project, error) {
+	var status string
+	e := db.QueryRow("SELECT status FROM project_status_history WHERE project_id=? AND effective_date<=? ORDER BY effective_date DESC,id DESC LIMIT 1", p.ID, asOf).Scan(&status)
+	if e != nil && e != sql.ErrNoRows {
+		return p, e
+	}
+	if e == nil {
+		p.ProjectStatus = status
+	} else {
+		p.ProjectStatus = ""
+	}
+	p.Tags, e = readProjectTags(db, p.ID)
+	return p, e
+}
 func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.require(w, r); !ok {
 		return
 	}
-	q := r.URL.Query()
-	where, args := projectFilterSQL(q)
-	rows, err := s.db.Query("SELECT "+projectColumns+" FROM projects WHERE "+strings.Join(where, " AND "), args...)
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	projects := []Project{}
-	for rows.Next() {
-		p, e := scanProject(rows)
-		if e == nil {
-			projects = append(projects, p)
-		}
-	}
-	rows.Close()
-	asOf := q.Get("asOfDate")
+	asOf := r.URL.Query().Get("asOfDate")
 	if asOf == "" {
-		asOf = time.Now().Format("2006-01-02")
+		asOf = time.Now().In(exportZone).Format("2006-01-02")
 	}
 	if !validDate(asOf, true) {
-		badRequest(w, "统计日期格式必须为 YYYY-MM-DD")
+		badRequest(w, "统计日期无效")
 		return
 	}
-	items := make([]ProjectListItem, 0, len(projects))
-	for _, p := range projects {
-		item := s.enrichProject(p, asOf)
-		item.FundingEvaluation = nil
-		for i := range item.FundingEvaluations {
-			if item.FundingEvaluations[i].FundingSource == q.Get("fundingSource") || q.Get("fundingSource") == "" && item.FundingEvaluations[i].FundingSource == "national" {
-				item.FundingEvaluation = &item.FundingEvaluations[i]
+	rows, e := s.db.Query("SELECT " + projectColumns + " FROM projects ORDER BY project_name")
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	ps := []Project{}
+	for rows.Next() {
+		p, err := scanProject(rows)
+		if err != nil {
+			rows.Close()
+			internal(w, err)
+			return
+		}
+		ps = append(ps, p)
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		internal(w, e)
+		return
+	}
+	items := []ProjectListItem{}
+	for _, p := range ps {
+		p, e = projectAt(s.db, p, asOf)
+		if e != nil {
+			internal(w, e)
+			return
+		}
+		item := ProjectListItem{Project: p}
+		item.ProgressNodes, item.ProgressIndex, item.CurrentNode, e = s.projectLedgerProgress(p.ID)
+		if e != nil {
+			internal(w, e)
+			return
+		}
+		if e = s.db.QueryRow(`SELECT COUNT(*) FROM project_issues WHERE project_id=? AND json_extract(payload,'$.status') IN ('未解决','处理中')`, p.ID).Scan(&item.IssueCount); e != nil {
+			internal(w, e)
+			return
+		}
+		records, err := fetchProgress(s.db, p.ID)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		for _, v := range records {
+			if v.RecordedAt[:10] <= asOf {
+				item.LatestProgress = v.CurrentSituation
+				item.LastStatusAt = v.RecordedAt
 				break
 			}
 		}
-		if !s.matchesBusiness(item.Project, q) || !matchesDerived(item, q) {
-			continue
-		}
-		items = append(items, item)
-	}
-	sortProjectItems(items, q.Get("sortBy"), q.Get("sortOrder") == "desc")
-	if q.Get("summaryOnly") == "true" {
-		jsonOut(w, 200, projectReport(items, q.Get("groupBy"), asOf))
-		return
-	}
-	if q.Get("namesOnly") == "true" {
-		names := make([]ProjectIdentity, len(items))
-		for i, item := range items {
-			names[i] = ProjectIdentity{item.Project.ProjectName, item.Project.SuccessDate}
-		}
-		jsonOut(w, 200, names)
-		return
-	}
-	page := positiveInt(q.Get("page"), 1)
-	pageSize := positiveInt(q.Get("pageSize"), 20)
-	if pageSize > 200 {
-		pageSize = 200
-	}
-	total := len(items)
-	start := (page - 1) * pageSize
-	if start > total {
-		start = total
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
-	jsonOut(w, 200, map[string]any{"items": items[start:end], "total": total, "page": page, "pageSize": pageSize, "asOfDate": asOf})
-}
-
-func (s *Server) enrichProject(p Project, asOf string) ProjectListItem {
-	item := ProjectListItem{Project: p, OutcomeEvaluations: []Evaluation{}, AsOfDate: asOf}
-	statuses, _ := s.fetchStatuses(p.ProjectName, p.SuccessDate)
-	for _, v := range statuses {
-		if len(v.RecordedAt) >= 10 && v.RecordedAt[:10] <= asOf && (v.RiskLevel != "无风险" || v.NeedsAttention) && (v.RiskClosedDate == "" || v.RiskClosedDate > asOf) {
-			item.OpenRisks++
+		if matchesProject(p, r.URL.Query()) {
+			items = append(items, item)
 		}
 	}
-	for i := range statuses {
-		if len(statuses[i].RecordedAt) >= 10 && statuses[i].RecordedAt[:10] <= asOf {
-			item.CurrentStatus = &statuses[i]
-			break
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i].Project.ProjectName, items[j].Project.ProjectName
+		if r.URL.Query().Get("sortOrder") == "desc" {
+			return a > b
 		}
-	}
-	milestones, _ := s.fetchMilestones(p.ProjectName, p.SuccessDate)
-	item.milestones = milestones
-	item.Project = s.businessProject(p, milestones, asOf)
-	for i := range milestones {
-		if item.Project.ProjectStatus != "已验收" && item.Project.ProjectStatus != "中止" && (milestones[i].Name == "中期" || milestones[i].Name == "结题") && milestones[i].PlannedDate != "" && milestones[i].Status != "已取消" && (milestones[i].ActualCompletionDate == "" || milestones[i].ActualCompletionDate > asOf) && (item.NextMilestone == nil || milestones[i].PlannedDate < item.NextMilestone.PlannedDate) {
-			m := milestones[i]
-			item.NextMilestone = &m
-		}
-	}
-	if p.PlannedStartDate != "" && p.PlannedEndDate != "" && p.PlannedEndDate > p.PlannedStartDate {
-		a, _ := time.Parse("2006-01-02", p.PlannedStartDate)
-		b, _ := time.Parse("2006-01-02", p.PlannedEndDate)
-		d, _ := time.Parse("2006-01-02", asOf)
-		rate := d.Sub(a).Hours() / b.Sub(a).Hours()
-		if rate < 0 {
-			rate = 0
-		}
-		if rate > 1 {
-			rate = 1
-		}
-		item.TimeProgress = &rate
-	}
-	evals, _ := s.calculate(p.ProjectName, asOf, p.SuccessDate)
-	for i := range evals {
-		e := evals[i]
-		if e.MetricCode == "funding" {
-			item.FundingEvaluation = &e
-			item.FundingEvaluations = append(item.FundingEvaluations, e)
-		} else {
-			item.OutcomeEvaluations = append(item.OutcomeEvaluations, e)
-		}
-	}
-	actuals, _ := s.fetchActuals(p.ProjectName, p.SuccessDate)
-	item.Funding = fundingSummary(p, actuals, asOf)
-	item.Health = assessHealth(p, milestones, statuses, evals, asOf, actuals)
-	return item
-}
-func matchesDerived(x ProjectListItem, q mapQuery) bool {
-	if !matchesWorkView(x, q.Get("workView")) {
-		return false
-	}
-	if v := q.Get("healthStatus"); v != "" && x.Health.Status != v {
-		return false
-	}
-	stage := x.Project.ProjectStatus
-	if v := q.Get("projectStatus"); v != "" && stage != v {
-		return false
-	}
-	if v := q.Get("stage"); v != "" && stage != v {
-		return false
-	}
-	if v := q.Get("riskLevel"); v != "" && (x.CurrentStatus == nil || x.CurrentStatus.RiskLevel != v) {
-		return false
-	}
-	if v := q.Get("needsAttention"); v != "" && (x.CurrentStatus == nil || x.CurrentStatus.NeedsAttention != (v == "true")) {
-		return false
-	}
-	if v := q.Get("milestoneStatus"); v != "" {
-		found := false
-		for i := range x.milestones {
-			found = found || x.milestones[i].Status == v
-		}
-		if !found {
-			return false
-		}
-	}
-	overdueFilter := q.Get("milestoneOverdue")
-	if overdueFilter == "" {
-		overdueFilter = q.Get("delayed")
-	}
-	if v := overdueFilter; v != "" {
-		overdue := false
-		for i := range x.milestones {
-			m := x.milestones[i]
-			overdue = overdue || milestoneOverdue(m, x.AsOfDate)
-		}
-		if overdue != (v == "true") {
-			return false
-		}
-	}
-	if v := q.Get("nextMilestoneFrom"); v != "" && (x.NextMilestone == nil || x.NextMilestone.PlannedDate < v) {
-		return false
-	}
-	if v := q.Get("nextMilestoneTo"); v != "" && (x.NextMilestone == nil || x.NextMilestone.PlannedDate > v) {
-		return false
-	}
-	if v := q.Get("hasFundingRequirement"); v != "" {
-		has := x.FundingEvaluation != nil && x.FundingEvaluation.RequiredValue != nil
-		if has != (v == "true") {
-			return false
-		}
-	}
-	if v := q.Get("fundingMet"); v != "" {
-		if x.FundingEvaluation == nil || x.FundingEvaluation.Met == nil || *x.FundingEvaluation.Met != (v == "true") {
-			return false
-		}
-	}
-	if !rateWithin(x.FundingEvaluation, q.Get("fundingRateMin"), q.Get("fundingRateMax")) {
-		return false
-	}
-	category := q.Get("outcomeCategory")
-	matchingOutcomes := x.OutcomeEvaluations
-	if category != "" {
-		matchingOutcomes = nil
-		for i := range x.OutcomeEvaluations {
-			if x.OutcomeEvaluations[i].OutcomeCategory == category {
-				matchingOutcomes = append(matchingOutcomes, x.OutcomeEvaluations[i])
-			}
-		}
-	}
-	if v := q.Get("hasOutcomeRequirement"); v != "" {
-		has := false
-		for i := range matchingOutcomes {
-			has = has || matchingOutcomes[i].RequiredValue != nil
-		}
-		if has != (v == "true") {
-			return false
-		}
-	}
-	if v := q.Get("outcomeMet"); v != "" {
-		found := false
-		for i := range matchingOutcomes {
-			found = found || (matchingOutcomes[i].Met != nil && *matchingOutcomes[i].Met == (v == "true"))
-		}
-		if !found {
-			return false
-		}
-	}
-	if q.Get("outcomeRateMin") != "" || q.Get("outcomeRateMax") != "" {
-		found := false
-		for i := range matchingOutcomes {
-			e := matchingOutcomes[i]
-			found = found || rateWithin(&e, q.Get("outcomeRateMin"), q.Get("outcomeRateMax"))
-		}
-		if !found {
-			return false
-		}
-	}
-	statusFrom := q.Get("latestStatusFrom")
-	if statusFrom == "" {
-		statusFrom = q.Get("statusUpdatedFrom")
-	}
-	statusTo := q.Get("latestStatusTo")
-	if statusTo == "" {
-		statusTo = q.Get("statusUpdatedTo")
-	}
-	if v := statusFrom; v != "" && (x.CurrentStatus == nil || x.CurrentStatus.RecordedAt[:10] < v) {
-		return false
-	}
-	if v := statusTo; v != "" && (x.CurrentStatus == nil || x.CurrentStatus.RecordedAt[:10] > v) {
-		return false
-	}
-	return true
-}
-
-type mapQuery interface{ Get(string) string }
-
-func rateWithin(e *Evaluation, min, max string) bool {
-	if min == "" && max == "" {
-		return true
-	}
-	if e == nil || e.CompletionRate == nil {
-		return false
-	}
-	if min != "" {
-		v, _ := strconv.ParseFloat(min, 64)
-		if *e.CompletionRate < v {
-			return false
-		}
-	}
-	if max != "" {
-		v, _ := strconv.ParseFloat(max, 64)
-		if *e.CompletionRate > v {
-			return false
-		}
-	}
-	return true
-}
-func sortProjectItems(xs []ProjectListItem, by string, desc bool) {
-	sort.SliceStable(xs, func(i, j int) bool {
-		a, b := xs[i], xs[j]
-		if desc {
-			a, b = b, a
-		}
-		less := false
-		switch by {
-		case "projectYear":
-			less = a.Project.ProjectYear < b.Project.ProjectYear
-		case "plannedEndDate":
-			less = a.Project.PlannedEndDate < b.Project.PlannedEndDate
-		case "nextMilestoneDate":
-			less = dateOf(a.NextMilestone) < dateOf(b.NextMilestone)
-		case "riskLevel":
-			less = riskRank(a.CurrentStatus) < riskRank(b.CurrentStatus)
-		case "fundingCompletionRate":
-			less = rateOf(a.FundingEvaluation) < rateOf(b.FundingEvaluation)
-		case "latestStatusAt":
-			less = statusDate(a.CurrentStatus) < statusDate(b.CurrentStatus)
-		default:
-			less = a.Project.ProjectName < b.Project.ProjectName
-		}
-		return less
+		return a < b
 	})
-}
-func dateOf(m *Milestone) string {
-	if m == nil {
-		return "9999-12-31"
+	page, size := positiveInt(r.URL.Query().Get("page"), 1), positiveInt(r.URL.Query().Get("pageSize"), 200)
+	if size > 200 {
+		size = 200
 	}
-	return m.PlannedDate
-}
-func statusDate(s *StatusRecord) string {
-	if s == nil {
-		return ""
+	start := (page - 1) * size
+	if start > len(items) {
+		start = len(items)
 	}
-	return s.RecordedAt
-}
-func riskRank(s *StatusRecord) int {
-	if s == nil {
-		return -1
+	end := start + size
+	if end > len(items) {
+		end = len(items)
 	}
-	return map[string]int{"无风险": 0, "低": 1, "中": 2, "高": 3}[s.RiskLevel]
-}
-func rateOf(e *Evaluation) float64 {
-	if e == nil || e.CompletionRate == nil {
-		return -1
-	}
-	return *e.CompletionRate
+	jsonOut(w, 200, map[string]any{"items": items[start:end], "total": len(items), "page": page, "pageSize": size})
 }
 
-func (s *Server) projectDetail(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.require(w, r); !ok {
-		return
+// projectLedgerProgress aligns every project to the same serial main workflow.
+// Periodic followups and inserted event nodes do not consume a ledger position.
+func (s *Server) projectLedgerProgress(projectID string) ([]string, int, string, error) {
+	canonical := []struct{ code, name string }{
+		{"reporting", "申报报备"}, {"duplication_check", "查重"}, {"decision", "申报决策"}, {"submission", "正式提交"}, {"application_result", "申报结果"},
+		{"confidentiality", "签署保密协议书"}, {"establishment", "建项"}, {"midterm", "中期"}, {"closing", "结题"}, {"acceptance", "验收"}, {"evaluation", "评价"},
 	}
-	name := r.URL.Query().Get("projectName")
-	p, err := s.getProject(name, requestProjectDate(r))
-	if err == sql.ErrNoRows {
-		notFound(w, "项目不存在")
-		return
+	var planID int64
+	if err := s.db.QueryRow("SELECT id FROM project_plans WHERE project_id=?", projectID).Scan(&planID); err == sql.ErrNoRows {
+		return make([]string, len(canonical)), 0, "", nil
+	} else if err != nil {
+		return nil, 0, "", err
 	}
+	rows, err := s.db.Query(`SELECT standard_code,status FROM plan_nodes WHERE plan_id=? AND standard_code NOT LIKE 'followup_%' AND event_reason=''`, planID)
 	if err != nil {
-		internal(w, err)
-		return
+		return nil, 0, "", err
 	}
+	defer rows.Close()
+	byCode := map[string]string{}
+	for rows.Next() {
+		var code, status string
+		if err = rows.Scan(&code, &status); err != nil {
+			return nil, 0, "", err
+		}
+		byCode[code] = status
+	}
+	if err = rows.Err(); err != nil {
+		return nil, 0, "", err
+	}
+	if len(byCode) == 0 {
+		return make([]string, len(canonical)), 0, "", nil
+	}
+	states := make([]string, len(canonical))
+	current := ""
+	index := len(states)
+	for i, node := range canonical {
+		status, exists := byCode[node.code]
+		states[i] = status
+		if states[i] == "" {
+			states[i] = "未开始"
+		}
+		if exists && current == "" && status != "已完成" && status != "已跳过" && status != "已取消" {
+			current = node.name
+			index = i
+		}
+	}
+	return states, index, current, nil
+}
+func matchesProject(p Project, q mapQuery) bool {
+	fields := map[string]string{"projectClassification": p.ProjectClassification, "type": p.Type, "projectType": p.Type, "specificType": p.SpecificType, "supervisingUnit": p.SupervisingUnit, "projectSource": p.Source, "projectStatus": p.ProjectStatus, "responsibleDepartment": p.ResponsibleDepartment, "projectManager": p.Owner, "managerId": p.ManagerID, "projectYear": strconv.Itoa(p.ProjectYear), "undertakingRole": p.Role}
+	for k, v := range fields {
+		if f := strings.TrimSpace(q.Get(k)); f != "" && !strings.Contains(strings.ToLower(v), strings.ToLower(f)) {
+			return false
+		}
+	}
+	if k := strings.TrimSpace(q.Get("keyword")); k != "" && !strings.Contains(strings.ToLower(p.ProjectName+" "+p.ProjectNo+" "+p.WBS), strings.ToLower(k)) {
+		return false
+	}
+	return true
+}
+func (s *Server) projectDetail(w http.ResponseWriter, r *http.Request) {
 	asOf := r.URL.Query().Get("asOfDate")
 	if asOf == "" {
-		asOf = time.Now().Format("2006-01-02")
+		asOf = time.Now().In(exportZone).Format("2006-01-02")
 	}
-	ms, _ := s.fetchMilestones(name, p.SuccessDate)
-	p = s.businessProject(p, ms, asOf)
-	reqs, _ := s.fetchRequirements(name, p.SuccessDate)
-	actuals, _ := s.fetchActuals(name, p.SuccessDate)
-	statuses, _ := s.fetchStatuses(name, p.SuccessDate)
-	evals, err := s.calculate(name, asOf, p.SuccessDate)
-	if err != nil {
-		internal(w, err)
+	if !validDate(asOf, true) {
+		badRequest(w, "统计日期无效")
 		return
 	}
-	funds, err := s.fetchFunding(name)
-	if err != nil {
-		internal(w, err)
+	d, e := loadProjectDetail(s.db, r.URL.Query().Get("projectId"), asOf)
+	if e != nil {
+		internal(w, e)
 		return
 	}
-	stops := []StopEvent{}
-	if p.Stop != nil {
-		stops = append(stops, *p.Stop)
-	}
-	records, err := fetchDetailRecords(s.db, p.ID)
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	initializationRequired, err := workflowInitializationRequired(s.db, p.ID)
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	jsonOut(w, 200, ProjectDetail{WorkflowInitializationRequired: initializationRequired, DetailRecords: records, FundingEntries: funds, Stops: stops, Tags: p.Tags, Funding: fundingSummary(p, actuals, asOf), Project: p, Milestones: ms, Requirements: reqs, Actuals: actuals, Statuses: statuses, Evaluation: evals, AsOfDate: asOf, Health: assessHealth(p, ms, statuses, evals, asOf, actuals)})
+	jsonOut(w, 200, d)
 }
-
-func positiveInt(raw string, fallback int) int {
-	v, err := strconv.Atoi(raw)
-	if err != nil || v < 1 {
+func loadProjectDetail(db businessReader, id, asOf string) (ProjectDetail, error) {
+	d := ProjectDetail{AsOfDate: asOf}
+	var e error
+	d.Project, e = scanProject(db.QueryRow("SELECT "+projectColumns+" FROM projects WHERE project_id=?", id))
+	if e != nil {
+		return d, e
+	}
+	d.Project, e = projectAt(db, d.Project, asOf)
+	if e != nil {
+		return d, e
+	}
+	d.ModuleRecords, e = fetchModuleRecords(db, id)
+	if e != nil {
+		return d, e
+	}
+	d.Plan, e = readProjectPlan(db, id)
+	if e != nil {
+		return d, e
+	}
+	d.Activity, e = fetchActivity(db, id)
+	if e != nil {
+		return d, e
+	}
+	d.WorkflowInitializationRequired = d.Plan.InitializationRequired
+	return d, nil
+}
+func positiveInt(s string, fallback int) int {
+	v, e := strconv.Atoi(s)
+	if e != nil || v < 1 {
 		return fallback
 	}
 	return v
 }
-func (s *Server) audit(projectName, objectType, recordKey, action, operator string, before, after any, dates ...string) {
-	_, _ = s.db.Exec("INSERT INTO audit_logs(project_name,project_success_date,object_type,record_key,action,operator,operated_at,before_json,after_json) VALUES(?,?,?,?,?,?,?,?,?)", projectName, auditProjectDate(before, after, dates...), objectType, recordKey, action, operator, time.Now().UTC().Format(time.RFC3339Nano), jsonString(before), jsonString(after))
-}
-func insertAudit(tx *sql.Tx, projectName, objectType, recordKey, action, operator string, before, after any, dates ...string) error {
-	date := auditProjectDate(before, after, dates...)
+func insertAudit(tx *sql.Tx, name, kind, key, action, operator string, before, after any) error {
 	var id string
-	if projectName != "" {
-		if err := tx.QueryRow("SELECT project_id FROM projects WHERE project_name=? AND ? IS NOT NULL", projectName, date).Scan(&id); err != nil {
-			return err
+	if name != "" {
+		if e := tx.QueryRow("SELECT project_id FROM projects WHERE project_name=?", name).Scan(&id); e != nil {
+			return e
 		}
 	}
-	_, err := tx.Exec("INSERT INTO audit_logs(project_id,project_name,project_success_date,object_type,record_key,action,operator,operated_at,before_json,after_json) VALUES(?,?,?,?,?,?,?,?,?,?)", id, projectName, date, objectType, recordKey, action, operator, time.Now().UTC().Format(time.RFC3339Nano), jsonString(before), jsonString(after))
-	return err
+	_, e := tx.Exec("INSERT INTO audit_logs(project_id,project_name,object_type,record_key,action,operator,operated_at,before_json,after_json) VALUES(?,?,?,?,?,?,?,?,?)", id, name, kind, key, action, operator, nowRFC(), jsonString(before), jsonString(after))
+	return e
 }
 func jsonString(v any) any {
 	if v == nil {
@@ -757,80 +521,4 @@ func jsonString(v any) any {
 	}
 	b, _ := json.Marshal(v)
 	return string(b)
-}
-
-type byteReadCloser struct{ *strings.Reader }
-
-func (b byteReadCloser) Close() error     { return nil }
-func newJSONBody(b []byte) byteReadCloser { return byteReadCloser{strings.NewReader(string(b))} }
-
-type projectExecer interface {
-	Exec(string, ...any) (sql.Result, error)
-}
-
-func insertProject(db projectExecer, p Project) (sql.Result, error) {
-	if p.ID == "" {
-		p.ID = "p-" + token()
-	}
-	result, err := insertProjectRecord(db, p)
-	if err != nil {
-		return result, err
-	}
-	return result, initializeWorkflow(db, p)
-}
-
-// Imports defer workflow creation until the user confirms the historical starting point.
-func insertProjectRecord(db projectExecer, p Project) (sql.Result, error) {
-	if p.ID == "" {
-		p.ID = "p-" + token()
-	}
-	result, err := db.Exec(`INSERT INTO projects(project_id,manager_id,project_name,project_no,region,source,type,specific_type,project_year,responsible_department,owner,lead_participating_units,total_funding,company_total_funding,planned_start_date,planned_end_date,success_date,role,internal_support_department,external_support_department,supervising_unit,archived,created_by,created_at,updated_by,updated_at,version,project_classification,wbs,application_date,acceptance_date,project_status,lead_unit,principal_investigator,topic_lead_unit,topic_leader,undertaking_company,technical_direction,introduction,research_content,management_agency,national_funding,self_funding,matching_funding,company_national_funding,company_self_funding,company_matching_funding,has_matching,health_status,health_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, p.ID, p.ManagerID, p.ProjectName, p.ProjectNo, p.Region, p.Source, p.Type, p.SpecificType, p.ProjectYear, p.ResponsibleDepartment, p.Owner, p.LeadParticipatingUnits, p.TotalFunding, p.CompanyTotalFunding, p.PlannedStartDate, p.PlannedEndDate, p.SuccessDate, p.Role, p.InternalSupportDepartment, p.ExternalSupportDepartment, p.SupervisingUnit, p.Archived, p.CreatedBy, p.CreatedAt, p.UpdatedBy, p.UpdatedAt, p.Version, p.ProjectClassification, p.WBS, p.ApplicationDate, p.AcceptanceDate, p.ProjectStatus, p.LeadUnit, p.PrincipalInvestigator, p.TopicLeadUnit, p.TopicLeader, p.UndertakingCompany, p.TechnicalDirection, p.Introduction, p.ResearchContent, p.ManagementAgency, p.NationalFunding, p.SelfFunding, p.MatchingFunding, p.CompanyNationalFunding, p.CompanySelfFunding, p.CompanyMatchingFunding, p.HasMatching, p.HealthStatus, p.HealthReason)
-	if err != nil {
-		return result, err
-	}
-	if err = saveProjectExtras(db, p); err != nil {
-		return result, err
-	}
-	return result, nil
-}
-
-func projectFilterSQL(q mapQuery) ([]string, []any) {
-	where := []string{"1=1"}
-	args := []any{}
-	filters := []struct{ key, col string }{{"managerId", "manager_id"}, {"region", "region"}, {"type", "type"}, {"specificType", "specific_type"}, {"responsibleDepartment", "responsible_department"}, {"owner", "owner"}, {"projectClassification", "project_classification"}, {"supervisingUnit", "supervising_unit"}, {"projectSource", "source"}, {"undertakingRole", "role"}, {"undertakingCompany", "undertaking_company"}, {"technicalDirection", "technical_direction"}, {"hasMatching", "has_matching"}}
-	for _, f := range filters {
-		if v := q.Get(f.key); v != "" {
-			where = append(where, f.col+"=?")
-			args = append(args, v)
-		}
-	}
-	if v := q.Get("keyword"); v != "" {
-		where = append(where, "(project_name LIKE ? OR project_no LIKE ? OR wbs LIKE ?)")
-		args = append(args, "%"+v+"%", "%"+v+"%", "%"+v+"%")
-	}
-	if v := q.Get("projectYear"); v != "" {
-		where = append(where, "project_year=?")
-		args = append(args, v)
-	}
-	if v := q.Get("archived"); v != "" {
-		where = append(where, "archived=?")
-		args = append(args, v == "true")
-	}
-	if v := q.Get("plannedStartFrom"); v != "" {
-		where = append(where, "planned_start_date>=?")
-		args = append(args, v)
-	}
-	if v := q.Get("plannedStartTo"); v != "" {
-		where = append(where, "planned_start_date<=?")
-		args = append(args, v)
-	}
-	if v := q.Get("plannedEndFrom"); v != "" {
-		where = append(where, "planned_end_date>=?")
-		args = append(args, v)
-	}
-	if v := q.Get("plannedEndTo"); v != "" {
-		where = append(where, "planned_end_date<=?")
-		args = append(args, v)
-	}
-	return where, args
 }

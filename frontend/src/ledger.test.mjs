@@ -9,7 +9,7 @@ function moduleURL(source) {
 }
 const detailURL = moduleURL(readFileSync(new URL('./detail.ts', import.meta.url), 'utf8'))
 const ledgerSource = readFileSync(new URL('./ledger.ts', import.meta.url), 'utf8').replace("from './detail'", `from '${detailURL}'`)
-const { matchingProjects, sortedProjects, dateConditionError, normalizeDateCondition, dateConditionLabel, ledgerValues } = await import(moduleURL(ledgerSource))
+const { matchingProjects, sortedProjects, dateConditionError, normalizeDateCondition, dateConditionLabel, ledgerValues, ledgerExportTable, defaultLedgerKeys } = await import(moduleURL(ledgerSource))
 
 const projects = Array.from({ length: 305 }, (_, index) => ({
   projectName: `项目${index + 1}`, wbs: `WBS-${index + 1}`, projectType: index % 2 ? '科技' : '研发',
@@ -76,4 +76,10 @@ test('timestamp filtering and date columns use the recorded calendar date and so
   assert.deepEqual(names(sortedProjects(datedProjects, 'successDate', 'desc')), ['范围外', '止日', '起日', '缺失'])
   assert.equal(dateConditionLabel(condition('successDate', 'range', '20250101', '2025/12/31')), '申报成功日期：2025-01-01 至 2025-12-31')
   assert.equal(matchingProjects(projects, {}, [condition('successDate', 'empty')]).length, 305)
+})
+
+test('ledger exports chosen business columns with independent department, owner and followup date',()=>{
+ const p={projectName:'项目',wbs:'不应自动导出',projectCode:'不应自动导出',projectStatus:'执行中',projectType:'科技',specificType:'不应自动导出',responsibleDepartment:'研究部',projectManager:'张三',latestProgress:'核对完成',lastStatusAt:'2026-10-13T09:00:00+08:00',id:'internal',version:9}
+ assert.deepEqual(ledgerExportTable([p],defaultLedgerKeys),[['项目名称','项目状态','项目类型','公司内牵头部门','公司内项目负责人','最新进展','跟进日期'],['项目','执行中','科技','研究部','张三','核对完成','2026-10-13']])
+ assert.deepEqual(ledgerExportTable([p],['name','projectCode']),[['项目名称','相关编号'],['项目','不应自动导出']])
 })

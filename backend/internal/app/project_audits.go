@@ -10,37 +10,8 @@ import (
 	"strings"
 )
 
-func (s *Server) ensureProjectIdentityColumns() error {
-	for _, table := range []string{"projects", "audit_logs"} {
-		var exists int
-		if err := s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name='project_id'", table).Scan(&exists); err != nil {
-			return err
-		}
-		if exists == 0 {
-			if _, err := s.db.Exec("ALTER TABLE " + table + " ADD COLUMN project_id TEXT NOT NULL DEFAULT ''"); err != nil {
-				return err
-			}
-		}
-	}
-	_, err := s.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_id ON projects(project_id) WHERE project_id<>''")
-	return err
-}
-
-type AuditEntry struct {
-	Changes      []AuditChange   `json:"changes"`
-	ID           int64           `json:"id"`
-	ObjectType   string          `json:"objectType"`
-	RecordKey    string          `json:"recordKey"`
-	Action       string          `json:"action"`
-	Operator     string          `json:"operator"`
-	OperatorName string          `json:"operatorName"`
-	OperatedAt   string          `json:"operatedAt"`
-	Before       json.RawMessage `json:"before"`
-	After        json.RawMessage `json:"after"`
-}
-
 func (s *Server) projectAudits(w http.ResponseWriter, r *http.Request) {
-	p, err := s.getProject(r.URL.Query().Get("projectName"), requestProjectDate(r))
+	p, err := projectByID(s.db, r.URL.Query().Get("projectId"))
 	if err != nil {
 		notFound(w, "项目不存在")
 		return
@@ -87,7 +58,7 @@ type AuditChange struct {
 }
 
 func auditChanges(kind string, before, after json.RawMessage) []AuditChange {
-	models := map[string]any{"project": Project{}, "milestone": Milestone{}, "requirement": Requirement{}, "actual": Actual{}, "status": StatusRecord{}}
+	models := map[string]any{"project": Project{}, "progress": ProgressRecord{}, "topic": ModuleRecord{}, "funding": ModuleRecord{}, "outcome": ModuleRecord{}}
 	t := reflect.TypeOf(models[kind])
 	labels := map[string]string{}
 	if t != nil {
@@ -99,7 +70,7 @@ func auditChanges(kind string, before, after json.RawMessage) []AuditChange {
 	if kind == "issue" {
 		labels = map[string]string{"description": "问题描述", "raisedDate": "提出日期", "topicId": "关联课题", "nodeId": "发现节点", "impact": "影响", "owner": "责任人", "plannedResolveDate": "计划解决日期", "measures": "解决措施", "status": "问题状态", "actualResolveDate": "实际解决日期", "resolution": "解决结果"}
 	}
-	if kind == "status" {
+	if kind == "progress" {
 		labels["nodeId"], labels["issueId"] = "关联节点", "关联问题"
 	}
 	previous, next := map[string]any{}, map[string]any{}
@@ -128,21 +99,7 @@ func auditChanges(kind string, before, after json.RawMessage) []AuditChange {
 	return changes
 }
 
-func auditFieldDisplay(key string, value any) string {
-	if raw, ok := value.(string); ok {
-		translations := map[string]map[string]string{
-			"metricCode":          {"funding": "经费", "outcome": "成果"},
-			"fundingSource":       {"national": "国拨", "self": "自筹", "matching": "国网配套"},
-			"targetMode":          {"cumulative": "累计目标", "period": "区间增量"},
-			"comparison":          {"gte": "大于等于", "lte": "小于等于", "eq": "等于"},
-			"calculationStrategy": {"LATEST_CUMULATIVE_TARGET": "最新累计目标", "SUM_PERIOD_TARGETS": "区间目标求和"},
-		}
-		if label := translations[key][raw]; label != "" {
-			return label
-		}
-	}
-	return auditDisplay(value)
-}
+func auditFieldDisplay(key string, value any) string { return auditDisplay(value) }
 
 func auditDisplay(value any) string {
 	if value == nil || value == "" {

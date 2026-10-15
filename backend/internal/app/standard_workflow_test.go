@@ -37,7 +37,7 @@ func standardSkipPlans(t *testing.T, s *Server, token string, n PlanNode) {
 }
 func standardAtResult(t *testing.T, s *Server, token string, p Project, plan ProjectPlan) ProjectPlan {
 	t.Helper()
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		n := plan.Nodes[i]
 		n.Status = "已跳过"
 		n.CancelledReason = "本次不涉及"
@@ -47,7 +47,7 @@ func standardAtResult(t *testing.T, s *Server, token string, p Project, plan Pro
 }
 func standardResult(t *testing.T, s *Server, token string, plan ProjectPlan, result, choice string) ProjectPlan {
 	t.Helper()
-	n := plan.Nodes[3]
+	n := plan.Nodes[4]
 	if n.Status != "已完成" {
 		standardSkipPlans(t, s, token, n)
 	}
@@ -61,7 +61,7 @@ func standardResult(t *testing.T, s *Server, token string, plan ProjectPlan, res
 
 func TestStandardWorkflowCreationAndBoundaries(t *testing.T) {
 	s, token, p, plan := standardFixture(t)
-	if len(plan.Nodes) != 4 || plan.Workflow == nil || plan.Workflow.ExecutionChoice != "" || plan.Workflow.FollowupMonths != 3 {
+	if len(plan.Nodes) != 5 || plan.Workflow == nil || plan.Workflow.ExecutionChoice != "" || plan.Workflow.FollowupMonths != 3 {
 		t.Fatalf("new plan: %+v", plan)
 	}
 	for i, n := range plan.Nodes {
@@ -121,9 +121,9 @@ func TestStandardWorkflowCreationAndBoundaries(t *testing.T) {
 
 func TestStandardWorkflowUserChoosesExecution(t *testing.T) {
 	for _, branch := range []struct {
-		result, choice, status string
-		nodes                  int
-	}{{"失败", "", "申报失败，已终止", 4}, {"成功", "无需执行", "已完成", 4}, {"成功", "待确认", "申报成功，待确认是否执行", 4}, {"成功", "需要执行", "执行中", 9}} {
+		result, choice, status, projectStatus string
+		nodes                                 int
+	}{{"失败", "", "申报失败，已终止", "申报失败", 5}, {"成功", "无需执行", "已完成", "已完成", 5}, {"成功", "待确认", "申报成功，待确认是否执行", "申报成功", 5}, {"成功", "需要执行", "执行中", "执行中", 10}} {
 		t.Run(branch.result+branch.choice, func(t *testing.T) {
 			s, token, p, plan := standardFixture(t)
 			plan = standardAtResult(t, s, token, p, plan)
@@ -133,20 +133,20 @@ func TestStandardWorkflowUserChoosesExecution(t *testing.T) {
 			}
 			var detail ProjectDetail
 			envelope(t, call(t, s, "GET", "/api/project?projectId="+p.ID, token, nil), &detail)
-			if detail.Project.ProjectStatus != branch.status {
-				t.Fatalf("detail status differs from explicitly confirmed workflow: %s", detail.Project.ProjectStatus)
+			if detail.Project.ProjectStatus != branch.projectStatus {
+				t.Fatalf("incorrect project status after confirmed workflow result: %s", detail.Project.ProjectStatus)
 			}
-			ledger := s.enrichProject(detail.Project, time.Now().Format("2006-01-02"))
-			if ledger.Project.ProjectStatus != branch.status {
+			ledger, err := projectAt(s.db, detail.Project, time.Now().Format("2006-01-02"))
+			if err != nil || ledger.ProjectStatus != branch.projectStatus {
 				t.Fatal("ledger and overview status disagree")
 			}
 			if branch.choice == "待确认" {
 				plan = standardResult(t, s, token, plan, "成功", "需要执行")
-				if len(plan.Nodes) != 9 || plan.Nodes[4].Status != "进行中" {
+				if len(plan.Nodes) != 10 || plan.Nodes[5].Status != "进行中" {
 					t.Fatal("later manual execution choice not honored")
 				}
 				plan = standardResult(t, s, token, plan, "成功", "需要执行")
-				if len(plan.Nodes) != 9 {
+				if len(plan.Nodes) != 10 {
 					t.Fatal("duplicate execution nodes")
 				}
 			}
@@ -170,7 +170,7 @@ func TestStandardWorkflowEventInsertionAndAtomicBranches(t *testing.T) {
 	input := appendPlanNodeInput{ProjectID: p.ID, Name: "申报方案调整", AfterNodeID: plan.Nodes[0].ID, BeforeNodeID: plan.Nodes[1].ID, EventReason: "主管部门要求变更", Version: plan.Workflow.Version}
 	var inserted ProjectPlan
 	envelope(t, call(t, s, "POST", "/api/project/plan/nodes", token, input), &inserted)
-	if len(inserted.Nodes) != 5 || inserted.Nodes[1].Name != input.Name || inserted.Nodes[1].EventReason != input.EventReason || inserted.Nodes[2].StandardCode != "decision" {
+	if len(inserted.Nodes) != 6 || inserted.Nodes[1].Name != input.Name || inserted.Nodes[1].EventReason != input.EventReason || inserted.Nodes[2].StandardCode != "duplication_check" {
 		t.Fatal("event interval incorrect")
 	}
 	if w := call(t, s, "POST", "/api/project/plan/nodes", token, input); w.Code != 409 {
@@ -181,13 +181,13 @@ func TestStandardWorkflowEventInsertionAndAtomicBranches(t *testing.T) {
 	}
 	// Finish the inserted flow by skipping applicable work, then force branch creation to fail.
 	plan = inserted
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		n := plan.Nodes[i]
 		n.Status = "已跳过"
 		n.CancelledReason = "不适用"
 		plan = standardUpdate(t, s, token, n)
 	}
-	n := plan.Nodes[4]
+	n := plan.Nodes[5]
 	standardSkipPlans(t, s, token, n)
 	n.Status = "已完成"
 	n.ActualEndDate = time.Now().Format("2006-01-02")
@@ -202,14 +202,14 @@ func TestStandardWorkflowEventInsertionAndAtomicBranches(t *testing.T) {
 		t.Fatalf("expected forced rollback: %d", w.Code)
 	}
 	plan = standardRead(t, s, token, p.ID)
-	if len(plan.Nodes) != 5 || plan.Nodes[4].Status != "进行中" || plan.Workflow.ApplicationResult != "" {
+	if len(plan.Nodes) != 6 || plan.Nodes[5].Status != "进行中" || plan.Workflow.ApplicationResult != "" {
 		t.Fatal("failed branch partially persisted")
 	}
 	if _, err := s.db.Exec("DROP TRIGGER fail_execution"); err != nil {
 		t.Fatal(err)
 	}
 	plan = standardUpdate(t, s, token, n)
-	if len(plan.Nodes) != 10 {
+	if len(plan.Nodes) != 11 {
 		t.Fatal("retry did not build exactly one execution flow")
 	}
 	var audit int
@@ -223,13 +223,13 @@ func TestWorkflowFollowupMonthEndsAdjustmentAndAcceptance(t *testing.T) {
 	plan = standardAtResult(t, s, token, p, plan)
 	plan = standardResult(t, s, token, plan, "成功", "需要执行")
 	// Explicitly skip the protocol; use a past month end as the actual establishment date.
-	n := plan.Nodes[4]
+	n := plan.Nodes[5]
 	n.Status = "已跳过"
 	n.CancelledReason = "无需保密协议"
 	plan = standardUpdate(t, s, token, n)
 	anchor := time.Date(time.Now().Year(), time.Now().Month()-7, 31, 0, 0, 0, 0, time.Local)
 	anchor = time.Date(anchor.Year(), anchor.Month(), 1, 0, 0, 0, 0, time.Local).AddDate(0, 1, -1)
-	n = plan.Nodes[5]
+	n = plan.Nodes[6]
 	standardSkipPlans(t, s, token, n)
 	n.Status = "已完成"
 	n.ActualEndDate = time.Now().Format("2006-01-02")
@@ -253,7 +253,7 @@ func TestWorkflowFollowupMonthEndsAdjustmentAndAcceptance(t *testing.T) {
 	completed.ActualDate = completed.PlannedDate
 	completed.Result = "收集了本期进度"
 	envelope(t, call(t, s, "PUT", fmt.Sprintf("/api/project/plan/followups/%d", completed.ID), token, completed), &plan)
-	if plan.Nodes[6].Status != "进行中" {
+	if plan.Nodes[7].Status != "进行中" {
 		t.Fatal("followup changed current main node")
 	}
 	if w := call(t, s, "PUT", fmt.Sprintf("/api/project/plan/followups/%d", completed.ID), token, completed); w.Code != 409 {
@@ -279,15 +279,26 @@ func TestWorkflowFollowupMonthEndsAdjustmentAndAcceptance(t *testing.T) {
 	if w := call(t, s, "PUT", "/api/project/plan/followups", token, settings); w.Code != 409 {
 		t.Fatal("stale cycle settings accepted")
 	}
-	for i := 6; i <= 8; i++ {
+	for i := 7; i <= 9; i++ {
 		n = plan.Nodes[i]
 		standardSkipPlans(t, s, token, n)
 		n.Status = "已完成"
 		n.ActualEndDate = time.Now().Format("2006-01-02")
 		n.CompletionResult = "已核对，通过"
 		plan = standardUpdate(t, s, token, n)
+		stored, err := projectByID(s.db, p.ID)
+		want := "执行中"
+		if n.StandardCode == "closing" {
+			want = "已结题"
+		}
+		if n.StandardCode == "acceptance" {
+			want = "已验收"
+		}
+		if err != nil || stored.ProjectStatus != want {
+			t.Fatalf("%s: expected %s, got %s (%v)", n.StandardCode, want, stored.ProjectStatus, err)
+		}
 	}
-	if len(plan.Nodes) != 10+len(plan.Workflow.Followups) || plan.Nodes[9].StandardCode != "evaluation" || plan.Nodes[9].Status != "进行中" || plan.Workflow.FollowupStop != time.Now().Format("2006-01-02") {
+	if len(plan.Nodes) != 11+len(plan.Workflow.Followups) || plan.Nodes[10].StandardCode != "evaluation" || plan.Nodes[10].Status != "进行中" || plan.Workflow.FollowupStop != time.Now().Format("2006-01-02") {
 		t.Fatal("acceptance did not create evaluation or stop followups")
 	}
 	for _, f := range plan.Workflow.Followups {
@@ -300,7 +311,7 @@ func TestWorkflowFollowupMonthEndsAdjustmentAndAcceptance(t *testing.T) {
 			}
 		}
 	}
-	n = plan.Nodes[9]
+	n = plan.Nodes[10]
 	standardSkipPlans(t, s, token, n)
 	n.Status = "已完成"
 	n.ActualEndDate = time.Now().Format("2006-01-02")
@@ -309,8 +320,12 @@ func TestWorkflowFollowupMonthEndsAdjustmentAndAcceptance(t *testing.T) {
 	if plan.Workflow.Status != "已完成" {
 		t.Fatal("evaluation failed to complete workflow")
 	}
+	stored, err := projectByID(s.db, p.ID)
+	if err != nil || stored.ProjectStatus != "已验收" {
+		t.Fatal("evaluation changed accepted project status", stored.ProjectStatus, err)
+	}
 	// Editing old success details must not reset an already completed workflow to execution.
-	n = plan.Nodes[3]
+	n = plan.Nodes[4]
 	n.CompletionEvidence = "补充编号"
 	plan = standardUpdate(t, s, token, n)
 	if plan.Workflow.Status != "已完成" {
@@ -320,10 +335,10 @@ func TestWorkflowFollowupMonthEndsAdjustmentAndAcceptance(t *testing.T) {
 
 func TestStandardActionAuditFailureAndTemplateProtection(t *testing.T) {
 	s, token, p, plan := standardFixture(t)
-	var templates []PlanTemplate
-	envelope(t, call(t, s, "POST", "/api/project/plan/templates", token, templateInput{Name: "自定义", ProjectType: "科技", Nodes: []planNodeInput{{Name: "任意"}}}), &templates)
-	if w := call(t, s, "POST", "/api/project/plan/apply", token, map[string]any{"projectId": p.ID, "templateId": templates[0].ID}); w.Code != 409 {
-		t.Fatal("template replaced standard flow")
+	for _, route := range []string{"/api/project/plan/templates", "/api/project/plan/apply"} {
+		if w := call(t, s, "POST", route, token, nil); w.Code != 404 {
+			t.Fatal("retired template route exists")
+		}
 	}
 	a := plan.Nodes[0].Actions[0]
 	a.Status = "已跳过"
@@ -367,7 +382,19 @@ func TestStandardWorkflowStopAndDeletionRetainAudit(t *testing.T) {
 	// Materialize a plan using the public schedule endpoint, without changing any node.
 	settings := map[string]any{"projectId": p.ID, "version": plan.Workflow.Version, "months": 1, "start": "2026-01-31"}
 	envelope(t, call(t, s, "PUT", "/api/project/plan/followups", token, settings), &plan)
-	envelope(t, call(t, s, "POST", "/api/project/stop?projectId="+p.ID, token, map[string]any{"version": p.Version, "reason": "主管部门中止"}), nil)
+	storedBefore, _ := projectByID(s.db, p.ID)
+	// Workflow cancellation is separate from the fixed project status dictionary.
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err = terminateStandardWorkflow(tx, storedBefore, "u-admin", nowPlan(), "测试停止流程"); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	plan = standardRead(t, s, token, p.ID)
 	if plan.Workflow.Status != "已终止" || plan.Workflow.FollowupStop == "" {
 		t.Fatal("stop did not terminate standard workflow")
@@ -411,7 +438,7 @@ func TestStandardPlanDatesStaySynchronizedWithoutCompletingNodes(t *testing.T) {
 	envelope(t, call(t, s, "PUT", "/api/project?projectId="+p.ID, token, stored), nil)
 	plan = standardAtResult(t, s, token, p, plan)
 	plan = standardResult(t, s, token, plan, "成功", "需要执行")
-	if plan.Nodes[6].PlannedEndDate != stored.PlannedMidtermDate || plan.Nodes[7].PlannedEndDate != stored.PlannedEndDate {
+	if plan.Nodes[7].PlannedEndDate != stored.PlannedMidtermDate || plan.Nodes[8].PlannedEndDate != stored.PlannedEndDate {
 		t.Fatal("execution flow ignored known plan dates")
 	}
 	stored, err = projectByID(s.db, p.ID)
@@ -422,7 +449,7 @@ func TestStandardPlanDatesStaySynchronizedWithoutCompletingNodes(t *testing.T) {
 	stored.AcceptanceDate = time.Now().Format("2006-01-02")
 	envelope(t, call(t, s, "PUT", "/api/project?projectId="+p.ID, token, stored), nil)
 	plan = standardRead(t, s, token, p.ID)
-	if plan.Nodes[6].PlannedEndDate != stored.PlannedMidtermDate || plan.Nodes[8].Status != "未开始" || len(plan.Nodes) != 9 || plan.Workflow.Status != "执行中" {
+	if plan.Nodes[7].PlannedEndDate != stored.PlannedMidtermDate || plan.Nodes[9].Status != "未开始" || len(plan.Nodes) != 10 || plan.Workflow.Status != "执行中" {
 		t.Fatal("time maintenance either failed to sync plan or implicitly completed acceptance")
 	}
 }

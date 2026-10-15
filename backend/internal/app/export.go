@@ -2,403 +2,399 @@ package app
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"github.com/xuri/excelize/v2"
 	"net/http"
 	"net/url"
-	"reflect"
 	"strings"
 	"time"
 	"unicode/utf16"
-
-	"github.com/xuri/excelize/v2"
 )
-
-var exportLabels = newExportLabels()
-
-func newExportLabels() map[string]string {
-	labels := map[string]string{
-		"RiskClosedDate": "风险解决日期",
-		"OutcomeName":    "指标名称", "Unit": "单位",
-		"ManagerID":              "项目管理人账号",
-		"FundingSource":          "经费来源",
-		"ProjectClassification":  "项目分类",
-		"WBS":                    "WBS号",
-		"ApplicationDate":        "申报日期",
-		"AcceptanceDate":         "验收时间",
-		"ProjectStatus":          "项目状态",
-		"LeadUnit":               "牵头单位",
-		"PrincipalInvestigator":  "项目总负责人",
-		"TopicLeadUnit":          "课题牵头单位",
-		"TopicLeader":            "课题负责人",
-		"UndertakingCompany":     "承担公司",
-		"TechnicalDirection":     "技术方向",
-		"Introduction":           "项目简介",
-		"ResearchContent":        "智芯研究内容",
-		"ManagementAgency":       "项目管理专业机构",
-		"NationalFunding":        "项目总国拨（万元）",
-		"SelfFunding":            "项目总自筹（万元）",
-		"MatchingFunding":        "项目国网配套（万元）",
-		"CompanyNationalFunding": "我司获国拨（万元）",
-		"CompanySelfFunding":     "我司纯自筹（万元）",
-		"CompanyMatchingFunding": "我司获国网配套（万元）",
-		"HasMatching":            "是否有国网配套",
-		"HealthStatus":           "人工健康状态",
-		"HealthReason":           "健康状态说明",
-		"ProjectName":            "项目名称", "ProjectNo": "项目编号", "Region": "省份 / 区域", "Source": "所属专项 / 数据来源", "Type": "项目大类", "SpecificType": "项目具体类型", "ProjectYear": "项目年份", "ResponsibleDepartment": "主责部门", "Owner": "公司内项目负责人", "LeadParticipatingUnits": "参与单位", "TotalFunding": "项目总经费（万元）", "CompanyTotalFunding": "我司总经费（万元）", "PlannedStartDate": "计划开始日期", "PlannedEndDate": "结题计划日期", "SuccessDate": "申报成功日期", "Role": "承担角色", "InternalSupportDepartment": "内部支撑部门", "ExternalSupportDepartment": "外部支撑部门", "SupervisingUnit": "主管部门", "Archived": "已归档", "CreatedBy": "创建人", "CreatedAt": "创建时间", "UpdatedBy": "更新人", "UpdatedAt": "更新时间", "Version": "版本号",
-		"ID": "记录编号", "Name": "里程碑名称", "PlannedDate": "计划日期", "ActualCompletionDate": "实际完成日期", "Status": "状态", "SortOrder": "排序号", "WeightBasisPoints": "权重", "Description": "说明", "MilestoneID": "关联里程碑", "TargetDate": "目标日期", "MetricCode": "指标", "OutcomeCategory": "成果类别", "TargetValue": "目标值", "TargetMode": "目标模式", "Comparison": "比较方式", "CalculationStrategy": "计算策略", "OccurredDate": "发生日期", "Value": "实际值", "Reference": "凭证或引用", "RecordedAt": "记录时间", "Stage": "项目阶段", "RiskLevel": "风险等级", "NeedsAttention": "需要关注", "CurrentSituation": "当前情况", "RiskDescription": "风险说明", "ActionTaken": "已采取动作", "ActionResult": "动作结果", "NextPlan": "下一步计划", "RequiredValue": "要求值", "ActualValue": "实际值", "Difference": "差额（实际−要求）", "CompletionRate": "完成率", "Met": "是否达标",
-	}
-	for _, field := range extraFields {
-		labels[field.Field] = field.Label
-	}
-	labels["Tags"], labels["Stop"], labels["StateEvidence"] = "标签", "中止事件", "判定依据"
-	return labels
-}
 
 var exportZone = time.FixedZone("Asia/Shanghai", 8*3600)
 
-func exportValue(field string, value reflect.Value, funding bool, milestones map[int64]string) any {
-	if value.Kind() == reflect.Slice || value.Kind() == reflect.Struct || (value.Kind() == reflect.Pointer && !value.IsNil() && value.Elem().Kind() == reflect.Struct) {
-		return jsonString(value.Interface())
+type exportField struct{ Key, Label string }
+
+var basicExportFields = []exportField{
+	{"projectName", "项目名称"}, {"projectStatus", "项目状态"}, {"projectClassification", "项目分类"}, {"type", "项目类型"}, {"specificType", "项目具体类型"}, {"projectYear", "项目年份"}, {"source", "所属专项"}, {"supervisingUnit", "主管部门"}, {"managementAgency", "项目管理专业机构"}, {"wbs", "WBS号"}, {"projectNo", "相关编号"}, {"role", "本单位角色"}, {"leadUnit", "牵头单位"}, {"principalInvestigator", "项目总负责人"}, {"leadParticipatingUnits", "参与单位"}, {"responsibleDepartment", "公司内牵头部门"}, {"owner", "公司内项目负责人"}, {"internalSupportDepartment", "公司内其他部门"}, {"introduction", "项目简介"}, {"researchContent", "智芯研究内容"}, {"notes", "备注"}, {"nationalFunding", "项目整体国拨（万元）"}, {"selfFunding", "项目整体自筹（万元）"}, {"totalFunding", "项目整体总资金（万元）"}, {"hasMatching", "是否有国网配套"}, {"matchingUnit", "国网配套单位"}, {"tags", "标签"},
+}
+var dateExportFields = []exportField{{"applicationDate", "申报日期"}, {"successDate", "申报成功日期"}, {"reportingDate", "申报报备时间"}, {"decisionDate", "申报决策时间"}, {"startDate", "开始时间"}, {"confidentialityDate", "签署保密协议书时间"}, {"establishmentDate", "建项时间"}, {"plannedMidtermDate", "计划中期时间"}, {"actualMidtermDate", "实际中期时间"}, {"plannedEndDate", "计划结题时间"}, {"actualEndDate", "实际结题时间"}, {"acceptanceDate", "验收时间"}}
+var topicFields = []exportField{{"name", "课题名称"}, {"number", "课题编号"}}
+var fundingFields = []exportField{{"date", "数据截至日期"}, {"nationalBudget", "国拨要求（万元）"}, {"selfBudget", "纯自筹要求（万元）"}, {"matchingBudget", "国网配套要求（万元）"}, {"nationalActual", "国拨累计使用（万元）"}, {"selfActual", "纯自筹累计使用（万元）"}, {"matchingActual", "国网配套累计使用（万元）"}, {"progress", "进展说明"}, {"reference", "调整依据引用"}}
+var outcomeFields = []exportField{{"category", "成果类别"}, {"requirement", "要求内容"}, {"deadline", "完成期限"}, {"progress", "完成进度"}, {"progressPercent", "完成百分比"}, {"date", "数据截至日期"}, {"reference", "证明材料引用"}}
+var issueFields = []exportField{{"description", "问题描述"}, {"raisedDate", "提出日期"}, {"impact", "影响"}, {"owner", "责任人"}, {"plannedResolveDate", "计划解决日期"}, {"measures", "解决措施"}, {"status", "问题状态"}, {"actualResolveDate", "实际解决日期"}, {"resolution", "解决结果"}}
+var progressFields = []exportField{{"recordedAt", "跟进时间"}, {"currentSituation", "本次进展"}, {"actionTaken", "已采取动作"}, {"actionResult", "动作结果"}, {"nextPlan", "下一步计划"}}
+var exportLabels = map[string]string{"ID": "记录编号", "Version": "版本", "UpdatedBy": "维护人", "UpdatedAt": "维护时间", "CreatedBy": "创建人", "CreatedAt": "创建时间", "NodeID": "关联节点", "IssueID": "关联问题", "ProjectID": "项目ID"}
+
+func init() {
+	for _, set := range [][]exportField{basicExportFields, dateExportFields, topicFields, fundingFields, outcomeFields, issueFields, progressFields} {
+		for _, f := range set {
+			exportLabels[strings.ToUpper(f.Key[:1])+f.Key[1:]] = f.Label
+		}
 	}
-	if value.Kind() == reflect.Pointer {
-		if value.IsNil() {
-			if field == "MilestoneID" {
-				return "未关联"
+	exportLabels["ProjectName"] = "项目名称"
+	exportLabels["ProjectNo"] = "相关编号"
+	exportLabels["Owner"] = "公司内项目负责人"
+	exportLabels["Type"] = "项目类型"
+	exportLabels["WBS"] = "WBS号"
+}
+func objectMap(value any) map[string]any {
+	raw, _ := json.Marshal(value)
+	out := map[string]any{}
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+func exportCells(value any, fields []exportField) []any {
+	m := objectMap(value)
+	out := []any{}
+	for _, f := range fields {
+		v := m[f.Key]
+		if v == nil {
+			v = ""
+		}
+		if f.Key == "tags" {
+			names := []string{}
+			if tags, ok := m["tags"].([]any); ok {
+				for _, tag := range tags {
+					if t, ok := tag.(map[string]any); ok {
+						names = append(names, fmt.Sprint(t["name"]))
+					}
+				}
 			}
-			return "未设置"
+			v = strings.Join(names, "；")
 		}
-		value = value.Elem()
-	}
-	if field == "MilestoneID" {
-		return fmt.Sprintf("%s（编号：%d）", milestones[value.Int()], value.Int())
-	}
-	if field == "TotalFunding" || field == "CompanyTotalFunding" {
-		return value.String()
-	}
-	if field == "WeightBasisPoints" {
-		return fmt.Sprintf("%.2f%%", float64(value.Int())/100)
-	}
-	if field == "CompletionRate" {
-		return fmt.Sprintf("%.2f%%", value.Float()*100)
-	}
-	if funding && (field == "Value" || field == "TargetValue" || field == "ActualValue" || field == "RequiredValue" || field == "Difference") {
-		return fmt.Sprintf("%s 万元", decimalText(value.Float()))
-	}
-	if value.Kind() == reflect.Bool {
-		if value.Bool() {
-			return "是"
+		if f.Key == "projectYear" && v == float64(0) {
+			v = ""
 		}
-		return "否"
+		out = append(out, v)
 	}
-	if value.Kind() == reflect.String {
-		raw := value.String()
-		if field == "FundingSource" {
-			return map[string]string{"national": "国拨", "self": "自筹", "matching": "国网配套"}[raw]
+	return out
+}
+func fieldHeaders(fields []exportField) []any {
+	out := []any{}
+	for _, f := range fields {
+		out = append(out, f.Label)
+	}
+	return out
+}
+func addWorkbookSheet(f *excelize.File, name string, headers []any, rows [][]any) error {
+	if len(f.GetSheetList()) == 1 && f.GetSheetList()[0] == "Sheet1" {
+		if e := f.SetSheetName("Sheet1", name); e != nil {
+			return e
 		}
-		if raw == "" {
-			return "未填写"
+	} else {
+		if _, e := f.NewSheet(name); e != nil {
+			return e
 		}
-		if field == "CreatedAt" || field == "UpdatedAt" || field == "RecordedAt" {
-			if t, e := time.Parse(time.RFC3339Nano, raw); e == nil {
-				return t.In(exportZone).Format("2006-01-02 15:04:05")
+	}
+	all := append([][]any{headers}, rows...)
+	for i, row := range all {
+		for j, v := range row {
+			if s, ok := v.(string); ok && len(utf16.Encode([]rune(s))) > 32767 {
+				return fmt.Errorf("%s第%d行“%v”文字超过Excel单元格限制", name, i+1, headers[j])
 			}
 		}
-		translations := map[string]map[string]string{"MetricCode": {"funding": "经费（万元）", "outcome": "成果（项）"}, "TargetMode": {"period": "区间增量", "cumulative": "累计目标"}, "Comparison": {"gte": "大于等于", "lte": "小于等于", "eq": "等于"}, "CalculationStrategy": {"SUM_PERIOD_TARGETS": "区间目标求和", "LATEST_CUMULATIVE_TARGET": "最新累计目标"}}
-		if label := translations[field][raw]; label != "" {
-			return label
-		}
-		return raw
-	}
-	return value.Interface()
-}
-func exportRecordBlocks(records any, milestones map[int64]string) string {
-	list := reflect.ValueOf(records)
-	blocks := []string{}
-	for i := 0; i < list.Len(); i++ {
-		item := list.Index(i)
-		metric := item.FieldByName("MetricCode")
-		funding := metric.IsValid() && metric.String() == "funding"
-		lines := []string{fmt.Sprintf("【第%d条】", i+1)}
-		for j := 0; j < item.NumField(); j++ {
-			field := item.Type().Field(j).Name
-			if field == "ProjectName" {
-				continue
-			}
-			lines = append(lines, fmt.Sprintf("%s：%v", exportLabels[field], exportValue(field, item.Field(j), funding, milestones)))
-		}
-		blocks = append(blocks, strings.Join(lines, "\n"))
-	}
-	if len(blocks) == 0 {
-		return "暂无记录"
-	}
-	return strings.Join(blocks, "\n\n")
-}
-func exportQuery[T any](tx *sql.Tx, columns, table, order, name string, date string, scan func(scanner) (T, error)) ([]T, error) {
-	rows, err := tx.Query("SELECT "+columns+" FROM "+table+" WHERE project_name=? AND ? IS NOT NULL ORDER BY "+order, name, date)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	result := []T{}
-	for rows.Next() {
-		v, e := scan(rows)
-		if e != nil {
-			return nil, e
-		}
-		result = append(result, v)
-	}
-	return result, rows.Err()
-}
-func exportDetail(tx *sql.Tx, name, asOf string, date string) (ProjectDetail, error) {
-	d := ProjectDetail{AsOfDate: asOf}
-	var err error
-	d.Project, err = scanProject(tx.QueryRow("SELECT "+projectColumns+" FROM projects WHERE project_name=? AND ? IS NOT NULL", name, date))
-	if err != nil {
-		return d, err
-	}
-	d.Milestones, err = exportQuery(tx, milestoneCols, "project_milestones", "planned_date,sort_order,id", name, date, scanMilestone)
-	if err != nil {
-		return d, err
-	}
-	d.Requirements, err = exportQuery(tx, requirementCols, "project_requirements", "target_date,id", name, date, scanRequirement)
-	if err != nil {
-		return d, err
-	}
-	d.Actuals, err = exportQuery(tx, actualCols, "project_actuals", "occurred_date,id", name, date, scanActual)
-	if err != nil {
-		return d, err
-	}
-	d.Statuses, err = exportQuery(tx, statusCols, "project_status_records", "recorded_at,id", name, date, scanStatus)
-	if err != nil {
-		return d, err
-	}
-	sortStatusRecords(d.Statuses)
-	d.Evaluation = calculateRecords(d.Requirements, d.Actuals, asOf)
-	d.Project.ProjectStatus = calculatedProjectStatus(d.Project, d.Milestones, asOf)
-	if d.FundingEntries, err = transactionRecords(tx, "funding_entries", fundingCols, name, date, scanFunding); err != nil {
-		return d, err
-	}
-	d.Project, err = decorateBusinessProject(tx, d.Project, d.Milestones, asOf)
-	if err != nil {
-		return d, err
-	}
-	d.DetailRecords, err = fetchDetailRecords(tx, d.Project.ID)
-	if err != nil {
-		return d, err
-	}
-	syncTopicFundingProject(&d.Project, d.DetailRecords, asOf)
-	d.Tags = d.Project.Tags
-	return d, nil
-}
-func exportRow(d ProjectDetail) []any {
-	row := []any{}
-	p := reflect.ValueOf(d.Project)
-	for i := 0; i < p.NumField(); i++ {
-		if p.Type().Field(i).Name == "ID" {
-			continue
-		}
-		row = append(row, exportValue(p.Type().Field(i).Name, p.Field(i), false, nil))
-	}
-	stage, risk, attention := d.Project.ProjectStatus, "未设置", "未设置"
-	if stage == "" {
-		stage = "未设置"
-	}
-	for _, v := range d.Statuses {
-		if len(v.RecordedAt) >= 10 && v.RecordedAt[:10] <= d.AsOfDate {
-			risk = v.RiskLevel
-			attention = fmt.Sprint(exportValue("NeedsAttention", reflect.ValueOf(v.NeedsAttention), false, nil))
-			break
+		if e := f.SetSheetRow(name, fmt.Sprintf("A%d", i+1), &row); e != nil {
+			return e
 		}
 	}
-	progress := "未设置"
-	names := map[int64]string{}
-	for _, m := range d.Milestones {
-		names[m.ID] = m.Name
+	last, _ := excelize.ColumnNumberToName(len(headers))
+	body, e := f.NewStyle(&excelize.Style{Alignment: &excelize.Alignment{WrapText: true, Vertical: "top"}})
+	if e != nil {
+		return e
 	}
-	for _, funding := range fundingTotals(d.Project, d.FundingEntries, d.AsOfDate, "") {
-		row = append(row, funding.Budget, funding.Adjustment, funding.Received, funding.Spent)
+	head, e := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}, Fill: excelize.Fill{Type: "pattern", Color: []string{"E8EFF7"}, Pattern: 1}})
+	if e != nil {
+		return e
 	}
-	health := assessHealth(d.Project, d.Milestones, d.Statuses, d.Evaluation, d.AsOfDate, d.Actuals)
-	return append(row, health.Status, strings.Join(health.Reasons, "；"), stage, risk, attention, progress, d.AsOfDate, len(d.Statuses), exportRecordBlocks(d.Milestones, names), exportRecordBlocks(d.Requirements, names), exportRecordBlocks(d.Actuals, names), exportRecordBlocks(d.Evaluation, names), exportRecordBlocks(d.Statuses, names))
+	if e = f.SetCellStyle(name, "A1", fmt.Sprintf("%s%d", last, len(all)), body); e != nil {
+		return e
+	}
+	if e = f.SetCellStyle(name, "A1", last+"1", head); e != nil {
+		return e
+	}
+	if e = f.SetColWidth(name, "A", last, 24); e != nil {
+		return e
+	}
+	if e = f.SetPanes(name, &excelize.Panes{Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft"}); e != nil {
+		return e
+	}
+	return f.AutoFilter(name, fmt.Sprintf("A1:%s%d", last, len(all)), nil)
 }
-func buildProjectWorkbook(details []ProjectDetail) ([]byte, error) {
+func buildProjectWorkbook(details []ProjectDetail, history, template bool) ([]byte, error) {
 	f := excelize.NewFile()
 	defer f.Close()
-	const sheet = "项目台账"
-	if err := f.SetSheetName("Sheet1", sheet); err != nil {
-		return nil, err
+	prefix := func(p Project) []any {
+		if template {
+			return []any{p.ID, p.ProjectName, p.Version}
+		}
+		return []any{p.ProjectName}
 	}
-	if _, err := f.NewSheet("资金明细"); err != nil {
-		return nil, err
+	baseHeaders := []any{"项目名称"}
+	if template {
+		baseHeaders = []any{"项目ID", "项目名称", "项目版本"}
 	}
-	fundRows := [][]any{{"项目名称", "发生日期", "类型", "范围", "来源", "金额（万元）", "说明", "凭证引用", "操作人", "操作时间"}}
+	basicFields := basicExportFields[1:]
+	basic := [][]any{}
+	dates := [][]any{}
 	for _, d := range details {
-		for _, entry := range d.FundingEntries {
-			fundRows = append(fundRows, []any{d.Project.ProjectName, entry.Date, entry.Kind, entry.Scope, entry.Source, entry.Amount, entry.Description, entry.Reference, entry.UpdatedBy, entry.UpdatedAt})
+		basic = append(basic, append(prefix(d.Project), exportCells(d.Project, basicFields)...))
+		dates = append(dates, append(prefix(d.Project), exportCells(d.Project, dateExportFields)...))
+	}
+	if e := addWorkbookSheet(f, "基本信息", append(append([]any{}, baseHeaders...), fieldHeaders(basicFields)...), basic); e != nil {
+		return nil, e
+	}
+	if e := addWorkbookSheet(f, "时间信息", append(append([]any{}, baseHeaders...), fieldHeaders(dateExportFields)...), dates); e != nil {
+		return nil, e
+	}
+	moduleSheets := []struct {
+		Kind, Sheet string
+		Fields      []exportField
+		History     bool
+	}{{"topic", "本单位课题", topicFields, false}, {"funding", "资金要求与使用", fundingFields, false}, {"outcome", "成果要求与进展", outcomeFields, false}}
+	if history && !template {
+		for _, spec := range append([]struct {
+			Kind, Sheet string
+			Fields      []exportField
+			History     bool
+		}{}, moduleSheets...) {
+			spec.Sheet += "维护历史"
+			spec.History = true
+			moduleSheets = append(moduleSheets, spec)
 		}
 	}
-	for i, row := range fundRows {
-		if err := f.SetSheetRow("资金明细", fmt.Sprintf("A%d", i+1), &row); err != nil {
-			return nil, err
+	for _, spec := range moduleSheets {
+		heads := append([]any{}, baseHeaders...)
+		if spec.Kind != "topic" {
+			heads = append(heads, "课题名称")
 		}
-	}
-	if err := exportDetailSheets(f, details); err != nil {
-		return nil, err
-	}
-	headers := []any{}
-	t := reflect.TypeOf(Project{})
-	for i := 0; i < t.NumField(); i++ {
-		if t.Field(i).Name == "ID" {
-			continue
+		if template {
+			heads = append(heads, "记录ID", "记录版本", "课题ID")
 		}
-		headers = append(headers, exportLabels[t.Field(i).Name])
-	}
-	for _, scope := range []string{"项目总体", "我司"} {
-		for _, label := range []string{"国拨", "自筹", "国网配套"} {
-			for _, kind := range []string{"调整后预算", "预算调整", "累计到账", "累计支出"} {
-				headers = append(headers, scope+label+kind+"（万元）")
+		if spec.History {
+			heads = append(heads, "版本", "维护时间")
+		}
+		heads = append(heads, fieldHeaders(spec.Fields)...)
+		rows := [][]any{}
+		for _, d := range details {
+			records := currentModuleRecords(d.ModuleRecords, d.AsOfDate)
+			if spec.Kind == "funding" && !spec.History {
+				records = currentFunding(d.ModuleRecords, d.AsOfDate)
+			}
+			if spec.History {
+				records = d.ModuleRecords
+			}
+			names := map[string]string{}
+			for _, v := range currentModuleRecords(d.ModuleRecords, d.AsOfDate) {
+				if v.Kind == "topic" {
+					names[v.ID] = v.Name
+				}
+			}
+			for _, v := range records {
+				if v.Kind != spec.Kind || v.Date > d.AsOfDate {
+					continue
+				}
+				row := prefix(d.Project)
+				if spec.Kind != "topic" {
+					name := names[v.TopicID]
+					if spec.Kind == "funding" && v.TopicID == "" {
+						name = "本单位总体"
+					}
+					row = append(row, name)
+				}
+				if template {
+					row = append(row, v.ID, v.Version, v.TopicID)
+				}
+				if spec.History {
+					row = append(row, v.Version, formatExportTime(v.UpdatedAt))
+				}
+				row = append(row, exportCells(v, spec.Fields)...)
+				rows = append(rows, row)
+			}
+		}
+		if len(rows) > 0 || template {
+			if e := addWorkbookSheet(f, spec.Sheet, heads, rows); e != nil {
+				return nil, e
 			}
 		}
 	}
-	headers = append(headers, "健康状态", "异常原因", "当前阶段", "当前风险", "需要关注", "时间进度", "统计日期", "动态条数", "全部里程碑", "全部目标要求", "全部实际执行", "指标评价", "全部项目动态")
-	rows := [][]any{headers}
-	for _, d := range details {
-		rows = append(rows, exportRow(d))
-	}
-	for i, row := range rows {
-		for j, value := range row {
-			if str, ok := value.(string); ok && len(utf16.Encode([]rune(str))) > 32767 {
-				return nil, fmt.Errorf("项目“%s”的“%v”超过 Excel 单元格 32767 字符限制，无法完整导出；请取消勾选该项目后重试", details[i-1].Project.ProjectName, headers[j])
-			}
+	for _, spec := range []struct {
+		Sheet  string
+		Fields []exportField
+	}{{"问题清单", issueFields}, {"跟进记录", progressFields}} {
+		heads := append([]any{}, baseHeaders...)
+		heads = append(heads, "关联节点", "关联课题", "关联问题")
+		if template {
+			heads = append(heads, "记录ID", "记录版本", "节点ID", "课题ID", "问题ID")
 		}
-		cell, _ := excelize.CoordinatesToCellName(1, i+1)
-		if err := f.SetSheetRow(sheet, cell, &row); err != nil {
-			return nil, err
-		}
-	}
-	end, _ := excelize.CoordinatesToCellName(len(headers), len(rows))
-	last, _ := excelize.ColumnNumberToName(len(headers))
-	body, err := f.NewStyle(&excelize.Style{Alignment: &excelize.Alignment{WrapText: true, Vertical: "top"}})
-	if err != nil {
-		return nil, err
-	}
-	if err = f.SetCellStyle(sheet, "A1", end, body); err != nil {
-		return nil, err
-	}
-	head, err := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Color: "FFFFFF"}, Fill: excelize.Fill{Type: "pattern", Color: []string{"176E65"}, Pattern: 1}, Alignment: &excelize.Alignment{WrapText: true, Vertical: "center"}})
-	if err != nil {
-		return nil, err
-	}
-	if err = f.SetCellStyle(sheet, "A1", last+"1", head); err != nil {
-		return nil, err
-	}
-	money, err := f.NewStyle(&excelize.Style{NumFmt: 4, Alignment: &excelize.Alignment{Vertical: "top"}})
-	if err != nil {
-		return nil, err
-	}
-	if len(details) > 0 {
-		column := 0
-		for i := 0; i < t.NumField(); i++ {
-			field := t.Field(i).Name
-			if field == "ID" {
-				continue
+		heads = append(heads, fieldHeaders(spec.Fields)...)
+		rows := [][]any{}
+		for _, d := range details {
+			nodes := map[int64]string{}
+			for _, n := range d.Plan.Nodes {
+				nodes[n.ID] = n.Name
 			}
-			column++
-			if strings.Contains(field, "Funding") {
-				letter, _ := excelize.ColumnNumberToName(column)
-				if err = f.SetCellStyle(sheet, letter+"2", fmt.Sprintf("%s%d", letter, len(rows)), money); err != nil {
-					return nil, err
+			topics := map[string]string{}
+			for _, v := range currentModuleRecords(d.ModuleRecords, d.AsOfDate) {
+				if v.Kind == "topic" {
+					topics[v.ID] = v.Name
+				}
+			}
+			issues := map[int64]string{}
+			for _, v := range d.Activity.Issues {
+				issues[v.ID] = v.Description
+			}
+			if spec.Sheet == "问题清单" {
+				for _, v := range d.Activity.Issues {
+					if v.RaisedDate > d.AsOfDate {
+						continue
+					}
+					node := ""
+					if v.NodeID != nil {
+						node = nodes[*v.NodeID]
+					}
+					row := append(prefix(d.Project), node, topics[v.TopicID], "")
+					if template {
+						row = append(row, v.ID, v.Version, v.NodeID, v.TopicID, "")
+					}
+					rows = append(rows, append(row, exportCells(v, spec.Fields)...))
+				}
+			} else {
+				for _, v := range d.Activity.Records {
+					if v.RecordedAt[:10] > d.AsOfDate {
+						continue
+					}
+					node, issue := "", ""
+					if v.NodeID != nil {
+						node = nodes[*v.NodeID]
+					}
+					if v.IssueID != nil {
+						issue = issues[*v.IssueID]
+					}
+					row := append(prefix(d.Project), node, "", issue)
+					if template {
+						row = append(row, v.ID, v.Version, v.NodeID, "", v.IssueID)
+					}
+					rows = append(rows, append(row, exportCells(v, spec.Fields)...))
 				}
 			}
 		}
+		if len(rows) > 0 || template {
+			if e := addWorkbookSheet(f, spec.Sheet, heads, rows); e != nil {
+				return nil, e
+			}
+		}
 	}
-	if err = f.SetColWidth(sheet, "A", last, 20); err != nil {
-		return nil, err
+	if !template {
+		nodes := [][]any{}
+		actions := [][]any{}
+		for _, d := range details {
+			for _, n := range d.Plan.Nodes {
+				nodes = append(nodes, []any{d.Project.ProjectName, n.Name, n.Phase, n.Status, n.PlannedEndDate, n.ActualStartDate, n.ActualEndDate, n.CompletionResult, n.CompletionEvidence, n.BlockedReason, n.CancelledReason})
+				for _, a := range n.Actions {
+					actions = append(actions, []any{d.Project.ProjectName, n.Name, a.Name, a.PlannedEndDate, a.ActualEndDate, a.Status, a.Result, a.NextPlan, a.Reference})
+				}
+			}
+		}
+		if len(nodes) > 0 {
+			if e := addWorkbookSheet(f, "项目节点", []any{"项目名称", "节点", "阶段", "状态", "计划完成日期", "实际开始日期", "实际完成日期", "完成结果", "完成依据", "阻塞原因", "取消或跳过原因"}, nodes); e != nil {
+				return nil, e
+			}
+		}
+		if len(actions) > 0 {
+			if e := addWorkbookSheet(f, "计划动作", []any{"项目名称", "节点", "动作", "计划完成日期", "实际完成日期", "状态", "结果", "下一步", "依据引用"}, actions); e != nil {
+				return nil, e
+			}
+		}
 	}
-	if err = f.SetColWidth(sheet, "AF", last, 65); err != nil {
-		return nil, err
+	mode := "当前资料"
+	if history {
+		mode = "当前资料及维护历史"
 	}
-	if err = f.SetPanes(sheet, &excelize.Panes{Freeze: true, XSplit: 1, YSplit: 1, TopLeftCell: "B2", ActivePane: "bottomRight"}); err != nil {
-		return nil, err
+	if template {
+		mode = "收集回填模板"
 	}
-	if err = f.AutoFilter(sheet, "A1:"+end, nil); err != nil {
-		return nil, err
+	asOf := ""
+	if len(details) > 0 {
+		asOf = details[0].AsOfDate
 	}
-	buffer, err := f.WriteToBuffer()
-	if err != nil {
-		return nil, err
+	if e := addWorkbookSheet(f, "导出说明", []any{"事项", "内容"}, [][]any{{"用途", mode}, {"数据截至日期", asOf}, {"截至日期口径", "资金、成果、跟进及状态按业务日期取数；基本资料、节点及问题采用当前维护值，不构成全项目历史还原"}, {"生成时间", time.Now().In(exportZone).Format("2006-01-02 15:04:05")}, {"资金口径", "本单位总体与课题分别维护，不相加；同课题不同期累计快照不得相加"}, {"未知数据", "空白表示未知，0表示确认无金额"}, {"回填规则", "使用收集模板回填；系统ID及版本不得修改；空白保留原值，清空请在详情维护"}}); e != nil {
+		return nil, e
 	}
-	return buffer.Bytes(), nil
+	b, e := f.WriteToBuffer()
+	if e != nil {
+		return nil, e
+	}
+	return b.Bytes(), nil
+}
+func formatExportTime(s string) string {
+	t, e := time.Parse(time.RFC3339Nano, s)
+	if e != nil {
+		return s
+	}
+	return t.In(exportZone).Format("2006-01-02 15:04:05")
 }
 func (s *Server) exportProjects(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.require(w, r); !ok {
 		return
 	}
-	var input struct {
-		Projects []ProjectIdentity `json:"projects"`
-		AsOfDate string            `json:"asOfDate"`
+	var in struct {
+		ProjectIDs []string `json:"projectIds"`
+		AsOfDate   string   `json:"asOfDate"`
+		History    bool     `json:"history"`
+		Template   bool     `json:"template"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
-	if decode(r, &input) != nil || len(input.Projects) == 0 {
+	if decode(r, &in) != nil || len(in.ProjectIDs) == 0 || len(in.ProjectIDs) > 5000 {
 		badRequest(w, "请选择需要导出的项目")
 		return
 	}
-	if input.AsOfDate == "" {
-		input.AsOfDate = time.Now().In(exportZone).Format("2006-01-02")
+	if in.AsOfDate == "" {
+		in.AsOfDate = time.Now().In(exportZone).Format("2006-01-02")
 	}
-	if !validDate(input.AsOfDate, true) {
-		badRequest(w, "统计日期格式必须为 YYYY-MM-DD")
+	if !validDate(in.AsOfDate, true) {
+		badRequest(w, "统计日期无效")
 		return
 	}
-	tx, err := s.db.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		internal(w, err)
+	tx, e := s.db.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
+	if e != nil {
+		internal(w, e)
 		return
 	}
 	defer tx.Rollback()
+	seen := map[string]bool{}
 	details := []ProjectDetail{}
-	seen := map[ProjectIdentity]bool{}
-	for _, key := range input.Projects {
-		name := key.ProjectName
-		if !validSuccessDate(key.SuccessDate) {
-			badRequest(w, "导出必须提供项目名称和申报成功日期")
-			return
-		}
-		if seen[key] {
+	for _, id := range in.ProjectIDs {
+		if seen[id] {
 			continue
 		}
-		seen[key] = true
-		d, e := exportDetail(tx, name, input.AsOfDate, key.SuccessDate)
-		if e == sql.ErrNoRows {
-			badRequest(w, "项目“"+name+"”已删除或重命名，请刷新台账后重新选择")
+		seen[id] = true
+		d, err := loadProjectDetail(tx, id, in.AsOfDate)
+		if err == sql.ErrNoRows {
+			badRequest(w, "项目已删除，请刷新后重试")
 			return
 		}
-		if e != nil {
-			internal(w, e)
+		if err != nil {
+			internal(w, err)
 			return
-		}
-		if d.Project.ManagerID != "" {
-			var username string
-			if e = tx.QueryRow("SELECT username FROM users WHERE id=?", d.Project.ManagerID).Scan(&username); e != nil && e != sql.ErrNoRows {
-				internal(w, e)
-				return
-			}
-			if username != "" {
-				d.Project.ManagerID = username
-			}
 		}
 		details = append(details, d)
 	}
-	if err = tx.Commit(); err != nil {
-		internal(w, err)
+	if e = tx.Commit(); e != nil {
+		internal(w, e)
 		return
 	}
-	data, err := buildProjectWorkbook(details)
-	if err != nil {
-		badRequest(w, err.Error())
+	data, e := buildProjectWorkbook(details, in.History, in.Template)
+	if e != nil {
+		badRequest(w, e.Error())
 		return
 	}
-	filename := "项目台账_" + time.Now().In(exportZone).Format("20060102_150405") + ".xlsx"
+	name := "项目资料"
+	if in.Template {
+		name = "项目收集模板"
+	}
+	filename := name + "_" + time.Now().In(exportZone).Format("20060102_150405") + ".xlsx"
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	w.Header().Set("Content-Disposition", "attachment; filename=projects.xlsx; filename*=UTF-8''"+url.PathEscape(filename))
 	w.Header().Set("Cache-Control", "no-store")

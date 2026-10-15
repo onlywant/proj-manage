@@ -18,8 +18,8 @@ const recordDraft = reactive({ id: 0, version: 0, businessDate: '', nodeId: null
 const issueDraft = reactive({ description: '', topicId: '', impact: '', owner: '', plannedResolveDate: '', measures: '', status: '未解决' as ProjectIssue['status'] })
 const initialRecord = ref<ProgressRecord | null>(null)
 const topics = computed(() => {
-  const map = new Map<string, NonNullable<ProjectDetail['detailRecords']>[number]>()
-  for (const v of props.detail.detailRecords || []) if (v.kind === 'topic' && (!map.has(v.id) || map.get(v.id)!.version < v.version)) map.set(v.id, v)
+  const map = new Map<string, NonNullable<ProjectDetail['moduleRecords']>[number]>()
+  for (const v of props.detail.moduleRecords || []) if (v.kind === 'topic' && (!map.has(v.id) || map.get(v.id)!.version < v.version)) map.set(v.id, v)
   return [...map.values()]
 })
 const contextRecords = computed(() => activity.value.records.filter(v => (v.nodeId || null) === (props.nodeId || null)))
@@ -86,7 +86,7 @@ async function save() {
       if (recordDraft.mode === 'existing' && !chosenIssue.value) throw new Error('请选择关联问题')
       if (recordDraft.mode === 'new' && !issueDraft.description.trim()) throw new Error('请填写问题描述')
       const resolve = canResolve.value && recordDraft.resolveIssue
-      const record: Partial<ProgressRecord> = { ...initialRecord.value, id: recordDraft.id, version: recordDraft.version, nodeId: recordDraft.nodeId, issueId: recordDraft.mode === 'existing' ? recordDraft.issueId : null, recordedAt: checkedDate(recordDraft.businessDate, true) + 'T09:00:00+08:00', currentSituation: recordDraft.currentSituation.trim(), actionsTaken: recordDraft.actionsTaken, actionResult: recordDraft.actionResult, nextPlan: recordDraft.nextPlan, riskLevel: initialRecord.value?.riskLevel || '无风险' }
+      const record: Partial<ProgressRecord> = { ...initialRecord.value, id: recordDraft.id, version: recordDraft.version, nodeId: recordDraft.nodeId, issueId: recordDraft.mode === 'existing' ? recordDraft.issueId : null, recordedAt: checkedDate(recordDraft.businessDate, true) + 'T09:00:00+08:00', currentSituation: recordDraft.currentSituation.trim(), actionsTaken: recordDraft.actionsTaken, actionResult: recordDraft.actionResult, nextPlan: recordDraft.nextPlan }
       await api.saveProgressRecord(props.detail.project.id!, record, { newIssue: recordDraft.mode === 'new' ? { ...issueDraft, plannedResolveDate: issueDraft.plannedResolveDate ? checkedDate(issueDraft.plannedResolveDate) : '' } : undefined, resolveIssue: resolve, actualResolveDate: resolve ? checkedDate(recordDraft.actualResolveDate, true) : undefined, issueVersion: chosenIssue.value?.version })
     }
     editor.value = null; notice.value = '记录已保存'; await load(); emit('changed')

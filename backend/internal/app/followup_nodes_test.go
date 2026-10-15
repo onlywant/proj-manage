@@ -9,7 +9,7 @@ import (
 func TestFollowupNodesLinkRecordsAndDoNotBlockMainFlow(t *testing.T) {
 	s, token, p := importedWorkflowFixture(t)
 	var plan ProjectPlan
-	envelope(t, call(t, s, "POST", "/api/project/plan", token, workflowInitializationInput{ProjectID: p.ID, Stage: "execution", Version: p.Version, ConfirmReset: true}), &plan)
+	envelope(t, call(t, s, "POST", "/api/project/plan", token, workflowInitializationInput{ProjectID: p.ID, Stage: "application_success", ExecutionChoice: "需要执行", Result: "历史申报成功", Version: p.Version, ConfirmReset: true}), &plan)
 	settings := map[string]any{"projectId": p.ID, "version": plan.Workflow.Version, "months": 1, "start": ""}
 	envelope(t, call(t, s, "PUT", "/api/project/plan/followups", token, settings), &plan)
 	if len(plan.Workflow.Followups) != 0 {
@@ -33,7 +33,7 @@ func TestFollowupNodesLinkRecordsAndDoNotBlockMainFlow(t *testing.T) {
 	// Idempotent refresh preserves the node ID, version and links.
 	settings["version"] = plan.Workflow.Version
 	envelope(t, call(t, s, "PUT", "/api/project/plan/followups", token, settings), &plan)
-	if len(plan.Nodes) != 6 {
+	if len(plan.Nodes) != 7 {
 		t.Fatal("refresh duplicated followup nodes")
 	}
 	for _, n := range plan.Nodes {
@@ -56,11 +56,11 @@ func TestFollowupNodesLinkRecordsAndDoNotBlockMainFlow(t *testing.T) {
 	f.Status = "进行中"
 	envelope(t, call(t, s, "PUT", fmt.Sprintf("/api/project/plan/followups/%d", f.ID), token, f), &plan)
 	// An active followup must not stop automatic main-node advancement.
-	n := plan.Nodes[0]
+	n := plan.Nodes[1]
 	n.Status = "已跳过"
 	n.CancelledReason = "无需保密协议"
 	plan = standardUpdate(t, s, token, n)
-	if plan.Nodes[1].StandardCode != "establishment" || plan.Nodes[1].Status != "进行中" {
+	if plan.Nodes[2].StandardCode != "establishment" || plan.Nodes[2].Status != "进行中" {
 		t.Fatal("active followup blocked main advancement")
 	}
 	var action PlanAction
@@ -84,7 +84,7 @@ func TestFollowupNodesLinkRecordsAndDoNotBlockMainFlow(t *testing.T) {
 	if err := s.installFollowupNodes(); err != nil {
 		t.Fatal(err)
 	}
-	if len(standardRead(t, s, token, p.ID).Nodes) != 6 {
+	if len(standardRead(t, s, token, p.ID).Nodes) != 7 {
 		t.Fatal("migration duplicated nodes")
 	}
 	// Completing acceptance still advances to evaluation while a followup exists.
@@ -124,7 +124,7 @@ func TestFollowupNodesRollbackAndMigration(t *testing.T) {
 		t.Fatal("node generation failure not reported")
 	}
 	plan = standardRead(t, s, token, p.ID)
-	if len(plan.Workflow.Followups) != 0 || plan.Workflow.FollowupMonths != 3 || len(plan.Nodes) != 9 {
+	if len(plan.Workflow.Followups) != 0 || plan.Workflow.FollowupMonths != 3 || len(plan.Nodes) != 10 {
 		t.Fatal("failed schedule left partial nodes or settings")
 	}
 	if _, err := s.db.Exec("DROP TRIGGER fail_followup_node"); err != nil {
@@ -137,7 +137,7 @@ func TestFollowupNodesRollbackAndMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan = standardRead(t, s, token, p.ID)
-	if len(plan.Nodes) != 10 || plan.Nodes[9].Status != "已完成" || plan.Nodes[9].CompletionResult != "旧跟进" {
+	if len(plan.Nodes) != 11 || plan.Nodes[10].Status != "已完成" || plan.Nodes[10].CompletionResult != "旧跟进" {
 		t.Fatal("existing followup not migrated to node")
 	}
 }
@@ -153,8 +153,8 @@ func TestDefaultFollowupsDoNotPrependExecutionToAcceptanceHistory(t *testing.T) 
 		t.Fatal(err)
 	}
 	var plan ProjectPlan
-	envelope(t, call(t, s, "POST", "/api/project/plan", token, workflowInitializationInput{ProjectID: p.ID, Stage: "acceptance", Version: p.Version, ConfirmReset: true}), &plan)
-	if plan.Workflow.FollowupMonths != 3 || len(plan.Workflow.Followups) != 0 || len(plan.Nodes) != 1 || plan.Nodes[0].StandardCode != "acceptance" {
+	envelope(t, call(t, s, "POST", "/api/project/plan", token, workflowInitializationInput{ProjectID: p.ID, Stage: "closed", Result: "历史结题完成", Version: p.Version, ConfirmReset: true}), &plan)
+	if plan.Workflow.FollowupMonths != 3 || len(plan.Workflow.Followups) != 0 || len(plan.Nodes) != 2 || plan.Nodes[0].StandardCode != "closing" || plan.Nodes[1].StandardCode != "acceptance" {
 		t.Fatal("default followups added execution nodes before a historical acceptance starting point")
 	}
 }
@@ -162,7 +162,7 @@ func TestDefaultFollowupsDoNotPrependExecutionToAcceptanceHistory(t *testing.T) 
 func TestFollowupSchedulesExpandThroughClosing(t *testing.T) {
 	s, token, p := importedWorkflowFixture(t)
 	var plan ProjectPlan
-	envelope(t, call(t, s, "POST", "/api/project/plan", token, workflowInitializationInput{ProjectID: p.ID, Stage: "execution", Version: p.Version, ConfirmReset: true}), &plan)
+	envelope(t, call(t, s, "POST", "/api/project/plan", token, workflowInitializationInput{ProjectID: p.ID, Stage: "application_success", ExecutionChoice: "需要执行", Result: "历史申报成功", Version: p.Version, ConfirmReset: true}), &plan)
 	anchor, _ := time.Parse("2006-01-02", time.Now().Format("2006-01-02"))
 	settings := map[string]any{"projectId": p.ID, "version": plan.Workflow.Version, "months": 1, "start": anchor.Format("2006-01-02")}
 	envelope(t, call(t, s, "PUT", "/api/project/plan/followups", token, settings), &plan)
@@ -177,7 +177,7 @@ func TestFollowupSchedulesExpandThroughClosing(t *testing.T) {
 	stored.PlannedEndDate = workflowMonthDate(anchor, 6).Format("2006-01-02")
 	envelope(t, call(t, s, "PUT", "/api/project?projectId="+p.ID, token, stored), nil)
 	plan = standardRead(t, s, token, p.ID)
-	if len(plan.Workflow.Followups) != 5 || len(plan.Nodes) != 10 {
+	if len(plan.Workflow.Followups) != 5 || len(plan.Nodes) != 11 {
 		t.Fatalf("closing date did not expand all periods: %+v", plan.Workflow.Followups)
 	}
 	for i, f := range plan.Workflow.Followups {
@@ -187,7 +187,7 @@ func TestFollowupSchedulesExpandThroughClosing(t *testing.T) {
 	}
 	settings["version"] = plan.Workflow.Version
 	envelope(t, call(t, s, "PUT", "/api/project/plan/followups", token, settings), &plan)
-	if len(plan.Workflow.Followups) != 5 || plan.Nodes[5].ID != first.ID || plan.Nodes[5].Version != first.Version {
+	if len(plan.Workflow.Followups) != 5 || plan.Nodes[6].ID != first.ID || plan.Nodes[6].Version != first.Version {
 		t.Fatal("refresh changed existing nodes or duplicated periods")
 	}
 	// Extending closing through the node editor immediately creates further periods.
@@ -208,7 +208,7 @@ func TestFollowupScheduleChangesReconcileEveryFuturePeriod(t *testing.T) {
 	plan = standardAtResult(t, s, token, p, plan)
 	plan = standardResult(t, s, token, plan, "成功", "需要执行")
 	anchor, _ := time.Parse("2006-01-02", time.Now().Format("2006-01-02"))
-	n := plan.Nodes[7]
+	n := plan.Nodes[8]
 	n.PlannedEndDate = workflowMonthDate(anchor, 7).Format("2006-01-02")
 	plan = standardUpdate(t, s, token, n)
 	settings := map[string]any{"projectId": p.ID, "version": plan.Workflow.Version, "months": 1, "start": anchor.Format("2006-01-02")}
@@ -221,7 +221,7 @@ func TestFollowupScheduleChangesReconcileEveryFuturePeriod(t *testing.T) {
 		before := append([]WorkflowFollowup(nil), plan.Workflow.Followups...)
 		settings["months"], settings["version"] = months, plan.Workflow.Version
 		envelope(t, call(t, s, "PUT", "/api/project/plan/followups", token, settings), &plan)
-		if len(plan.Workflow.Followups) != 6/months || len(plan.Nodes) != 9+6/months {
+		if len(plan.Workflow.Followups) != 6/months || len(plan.Nodes) != 10+6/months {
 			t.Fatal("cycle adjustment left obsolete periods or nodes")
 		}
 		for i, f := range plan.Workflow.Followups {
@@ -247,10 +247,10 @@ func TestFollowupScheduleChangesReconcileEveryFuturePeriod(t *testing.T) {
 	f = plan.Workflow.Followups[5]
 	f.Status = "进行中"
 	envelope(t, call(t, s, "PUT", fmt.Sprintf("/api/project/plan/followups/%d", f.ID), token, f), &plan)
-	n = plan.Nodes[7]
+	n = plan.Nodes[8]
 	n.PlannedEndDate = workflowMonthDate(anchor, 3).Format("2006-01-02")
 	plan = standardUpdate(t, s, token, n)
-	if len(plan.Workflow.Followups) != 3 || len(plan.Nodes) != 12 {
+	if len(plan.Workflow.Followups) != 3 || len(plan.Nodes) != 13 {
 		t.Fatal("shortened closing retained superseded periods")
 	}
 	for i, f := range plan.Workflow.Followups {
@@ -259,7 +259,7 @@ func TestFollowupScheduleChangesReconcileEveryFuturePeriod(t *testing.T) {
 			t.Fatalf("shortened closing changed period %d incorrectly: %+v", i+1, f)
 		}
 	}
-	n = plan.Nodes[7]
+	n = plan.Nodes[8]
 	n.PlannedEndDate = workflowMonthDate(anchor, 7).Format("2006-01-02")
 	plan = standardUpdate(t, s, token, n)
 	if len(plan.Workflow.Followups) != 6 {
@@ -291,7 +291,7 @@ func TestFollowupMigrationExpandsExistingSinglePeriodSchedule(t *testing.T) {
 			t.Fatal(err)
 		}
 		plan = standardRead(t, s, token, p.ID)
-		if len(plan.Workflow.Followups) != 3 || len(plan.Nodes) != 12 {
+		if len(plan.Workflow.Followups) != 3 || len(plan.Nodes) != 13 {
 			t.Fatal("migration failed to fill every interval before closing idempotently")
 		}
 	}
@@ -300,7 +300,7 @@ func TestFollowupMigrationExpandsExistingSinglePeriodSchedule(t *testing.T) {
 func TestDefaultFollowupCycleAndCorrectionRollback(t *testing.T) {
 	s, token, p := importedWorkflowFixture(t)
 	var plan ProjectPlan
-	envelope(t, call(t, s, "POST", "/api/project/plan", token, workflowInitializationInput{ProjectID: p.ID, Stage: "execution", Version: p.Version, ConfirmReset: true}), &plan)
+	envelope(t, call(t, s, "POST", "/api/project/plan", token, workflowInitializationInput{ProjectID: p.ID, Stage: "application_success", ExecutionChoice: "需要执行", Result: "历史申报成功", Version: p.Version, ConfirmReset: true}), &plan)
 	if plan.Workflow.FollowupMonths != 3 || len(plan.Workflow.Followups) != 0 {
 		t.Fatal("three-month default should wait for a real start date")
 	}
@@ -313,7 +313,7 @@ func TestDefaultFollowupCycleAndCorrectionRollback(t *testing.T) {
 	stored.PlannedEndDate = workflowMonthDate(anchor, 9).Format("2006-01-02")
 	envelope(t, call(t, s, "PUT", "/api/project?projectId="+p.ID, token, stored), nil)
 	plan = standardRead(t, s, token, p.ID)
-	if plan.Workflow.FollowupMonths != 3 || len(plan.Workflow.Followups) != 2 || plan.Nodes[0].Status != "进行中" {
+	if plan.Workflow.FollowupMonths != 3 || len(plan.Workflow.Followups) != 2 || plan.Nodes[1].Status != "进行中" {
 		t.Fatal("date maintenance did not generate the default cycle independently of main flow")
 	}
 	for i, f := range plan.Workflow.Followups {
@@ -334,7 +334,7 @@ func TestDefaultFollowupCycleAndCorrectionRollback(t *testing.T) {
 		t.Fatal("failed cycle correction partially persisted settings or nodes")
 	}
 	for i, f := range plan.Workflow.Followups {
-		if f.ID != old.Workflow.Followups[i].ID || f.Status != "未完成" || plan.Nodes[5+i].ID != old.Nodes[5+i].ID {
+		if f.ID != old.Workflow.Followups[i].ID || f.Status != "未完成" || plan.Nodes[6+i].ID != old.Nodes[6+i].ID {
 			t.Fatal("failed correction did not restore deleted nodes")
 		}
 	}
@@ -342,7 +342,7 @@ func TestDefaultFollowupCycleAndCorrectionRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Planned actions are deleted with obsolete nodes; real project activity is unlinked.
-	node := plan.Nodes[5]
+	node := plan.Nodes[6]
 	var action PlanAction
 	envelope(t, call(t, s, "POST", fmt.Sprintf("/api/project/plan/nodes/%d/actions", node.ID), token, PlanAction{Name: "本期计划", PlannedEndDate: node.PlannedEndDate, Status: "未完成"}), &action)
 	envelope(t, call(t, s, "POST", "/api/project/activity?projectId="+p.ID, token, map[string]any{
@@ -350,7 +350,7 @@ func TestDefaultFollowupCycleAndCorrectionRollback(t *testing.T) {
 		"newIssue": map[string]any{"description": "关联问题", "raisedDate": anchor.Format("2006-01-02")},
 	}), nil)
 	envelope(t, call(t, s, "PUT", "/api/project/plan/followups", token, settings), &plan)
-	if len(plan.Workflow.Followups) != 4 || len(plan.Nodes) != 9 {
+	if len(plan.Workflow.Followups) != 4 || len(plan.Nodes) != 10 {
 		t.Fatal("two-month correction did not replace default arrangements")
 	}
 	var count int
@@ -398,7 +398,7 @@ func TestFollowupMigrationDefaultsAndRemovesOldScheduleCancellations(t *testing.
 			t.Fatal(err)
 		}
 		plan = standardRead(t, s, token, p.ID)
-		if plan.Workflow.FollowupMonths != 3 || len(plan.Workflow.Followups) != 2 || len(plan.Nodes) != 11 {
+		if plan.Workflow.FollowupMonths != 3 || len(plan.Workflow.Followups) != 2 || len(plan.Nodes) != 12 {
 			t.Fatal("migration retained old cancellation or failed to apply the three-month default")
 		}
 		for _, f := range plan.Workflow.Followups {

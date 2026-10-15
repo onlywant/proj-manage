@@ -41,15 +41,3 @@ func (s *Server) resolveManager(value string) (string, error) {
 	}
 	return id, nil
 }
-
-func (s *Server) ensureManagerColumn() error {
-	var exists int
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name='manager_id'").Scan(&exists); err != nil {
-		return err
-	}
-	if exists == 0 {
-		_, err := s.db.Exec("ALTER TABLE projects ADD COLUMN manager_id TEXT NOT NULL DEFAULT ''")
-		return err
-	}
-	return nil
-}

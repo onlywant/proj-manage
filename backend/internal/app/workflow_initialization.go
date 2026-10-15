@@ -2,6 +2,7 @@ package app
 
 import (
 	"database/sql"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -10,14 +11,17 @@ import (
 // Existing imports, including projects with maintained plans, get one explicit reset.
 // The marker survives restarts so confirmed projects are never initialized twice.
 func (s *Server) installWorkflowInitializationSchema() error {
-	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS project_workflow_initializations(
+	return installWorkflowInitializationSchema(s.db)
+}
+func installWorkflowInitializationSchema(db schemaDatabase) error {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS project_workflow_initializations(
  project_id TEXT PRIMARY KEY,
  initialized INTEGER NOT NULL DEFAULT 0);
  CREATE TRIGGER IF NOT EXISTS delete_project_workflow_initialization AFTER DELETE ON projects BEGIN
  DELETE FROM project_workflow_initializations WHERE project_id=OLD.project_id; END;
  INSERT OR IGNORE INTO project_workflow_initializations(project_id)
  SELECT DISTINCT p.project_id FROM projects p JOIN audit_logs a
- ON a.project_id=p.project_id OR (a.project_id='' AND a.project_name=p.project_name)
+ ON a.project_id=p.project_id
  WHERE a.object_type='project' AND a.action='import' AND a.before_json IS NULL;`)
 	return err
 }
@@ -30,14 +34,98 @@ func workflowInitializationRequired(db businessReader, projectID string) (bool, 
 }
 
 type workflowInitializationInput struct {
-	ProjectID       string `json:"projectId"`
-	Stage           string `json:"stage"`
-	ExecutionChoice string `json:"executionChoice"`
-	ActualDate      string `json:"actualDate"`
-	Result          string `json:"result"`
-	Evidence        string `json:"evidence"`
-	Version         int64  `json:"version"`
-	ConfirmReset    bool   `json:"confirmReset"`
+	ProjectID           string `json:"projectId"`
+	Stage               string `json:"stage"`
+	ExecutionChoice     string `json:"executionChoice"`
+	LastCompletedCode   string `json:"lastCompletedCode"`
+	EvaluationCompleted bool   `json:"evaluationCompleted"`
+	ApplicationFailed   bool   `json:"applicationFailed"`
+	Terminated          bool   `json:"terminated"`
+	ActualDate          string `json:"actualDate"`
+	Result              string `json:"result"`
+	Evidence            string `json:"evidence"`
+	Version             int64  `json:"version"`
+	ConfirmReset        bool   `json:"confirmReset"`
+}
+
+type historicalWorkflowDefinition struct {
+	specs                                                   []standardNodeSpec
+	status, appResult, choice, completedCode, projectStatus string
+}
+
+// Retain the latest confirmed milestone and the work still ahead. Historical
+// milestones have no work plans, and unknown dates must remain unknown.
+func historicalWorkflowStart(in workflowInitializationInput) (historicalWorkflowDefinition, error) {
+	if !in.Terminated && ((in.EvaluationCompleted && in.Stage != "accepted") || (in.ApplicationFailed && in.Stage != "application") || (in.LastCompletedCode != "" && in.Stage != "application" && in.Stage != "application_success")) {
+		return historicalWorkflowDefinition{}, fmt.Errorf("历史进度与所选起点不一致")
+	}
+	d := historicalWorkflowDefinition{specs: append([]standardNodeSpec(nil), applicationNodes...), status: "申报中", projectStatus: "申报中"}
+	if in.Terminated {
+		d.specs = []standardNodeSpec{{code: "termination", phase: "结束", name: "项目终止"}}
+		d.status, d.completedCode, d.projectStatus = "已终止", "termination", "已终止"
+		return d, nil
+	}
+	switch in.Stage {
+	case "accepted":
+		d.appResult, d.choice, d.projectStatus = "成功", "需要执行", "已验收"
+		d.specs, d.status, d.completedCode = []standardNodeSpec{executionNodes[len(executionNodes)-1], evaluationNode}, "已验收，待评价", "acceptance"
+		if in.EvaluationCompleted {
+			d.specs, d.status, d.completedCode = []standardNodeSpec{evaluationNode}, "已完成", "evaluation"
+		}
+	case "closed":
+		d.specs = append([]standardNodeSpec(nil), executionNodes[len(executionNodes)-2:]...)
+		d.status, d.appResult, d.choice, d.completedCode, d.projectStatus = "已结题，待验收", "成功", "需要执行", "closing", "已结题"
+	case "application_success":
+		if !map[string]bool{"待确认": true, "需要执行": true, "无需执行": true}[in.ExecutionChoice] {
+			return d, fmt.Errorf("请选择是否需要后续执行")
+		}
+		d.appResult, d.choice, d.completedCode, d.projectStatus = "成功", in.ExecutionChoice, "application_result", "申报成功"
+		d.specs, d.status = []standardNodeSpec{applicationNodes[len(applicationNodes)-1]}, "申报成功，待确认是否执行"
+		if d.choice == "无需执行" {
+			d.status, d.projectStatus = "已完成", "已完成"
+		} else if d.choice == "需要执行" {
+			d.status, d.projectStatus = "执行中", "执行中"
+			d.specs = append(d.specs, executionNodes...)
+			if in.LastCompletedCode != "" && in.LastCompletedCode != "application_result" {
+				index := -1
+				for i, n := range executionNodes[:3] {
+					if n.code == in.LastCompletedCode {
+						index = i
+					}
+				}
+				if index < 0 {
+					return d, fmt.Errorf("请选择已完成的执行节点；已结题或已验收请使用对应起点")
+				}
+				d.specs, d.completedCode = append([]standardNodeSpec(nil), executionNodes[index:]...), in.LastCompletedCode
+			}
+		} else if in.LastCompletedCode != "" {
+			return d, fmt.Errorf("尚未确认执行，不能确认执行进度")
+		}
+	case "application":
+		if in.ApplicationFailed {
+			d.specs = []standardNodeSpec{applicationNodes[len(applicationNodes)-1]}
+			d.status, d.appResult, d.completedCode, d.projectStatus = "申报失败，已终止", "失败", "application_result", "申报失败"
+		} else if in.LastCompletedCode != "" {
+			index := -1
+			for i, n := range applicationNodes[:len(applicationNodes)-1] {
+				if n.code == in.LastCompletedCode {
+					index = i
+				}
+			}
+			if index < 0 {
+				return d, fmt.Errorf("请选择已完成的申报节点")
+			}
+			d.specs, d.completedCode = append([]standardNodeSpec(nil), applicationNodes[index:]...), in.LastCompletedCode
+		}
+	default:
+		return d, fmt.Errorf("请选择项目当前进度")
+	}
+	for i := range d.specs {
+		if d.specs[i].code == d.completedCode {
+			d.specs[i].actions = nil
+		}
+	}
+	return d, nil
 }
 
 func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Request) {
@@ -87,12 +175,13 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 	if in.Stage == "" {
 		in.Stage = "application"
 	}
-	if !map[string]bool{"accepted": true, "acceptance": true, "execution": true, "application_success": true, "application": true}[in.Stage] {
+	if !map[string]bool{"accepted": true, "closed": true, "application_success": true, "application": true}[in.Stage] {
 		badRequest(w, "请选择项目当前进度")
 		return
 	}
-	if in.Stage == "application_success" && !map[string]bool{"待确认": true, "需要执行": true, "无需执行": true}[in.ExecutionChoice] {
-		badRequest(w, "请选择是否需要后续执行")
+	definition, err := historicalWorkflowStart(in)
+	if err != nil {
+		badRequest(w, err.Error())
 		return
 	}
 	if !validDate(in.ActualDate, false) || in.ActualDate > time.Now().Format("2006-01-02") {
@@ -100,18 +189,22 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	in.Result, in.Evidence = strings.TrimSpace(in.Result), strings.TrimSpace(in.Evidence)
-	if (in.Stage == "accepted" || in.Stage == "application_success") && in.Result == "" {
+	if definition.completedCode == "" && in.ActualDate != "" {
+		badRequest(w, "尚未确认完成节点，不能填写历史完成日期")
+		return
+	}
+	if definition.completedCode != "" && in.Result == "" {
 		badRequest(w, "请填写已确认的历史结果")
 		return
 	}
 	if pending {
 		// User explicitly requested removal of previous workflow and business records.
 		for _, q := range []string{
-			`DELETE FROM progress_links WHERE status_id IN (SELECT id FROM project_status_records WHERE project_name=?) OR issue_id IN (SELECT id FROM project_issues WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?))`,
-			`DELETE FROM project_status_records WHERE project_name=?`,
+			`DELETE FROM progress_links WHERE record_id IN (SELECT id FROM project_progress_records WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?)) OR issue_id IN (SELECT id FROM project_issues WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?))`,
+			`DELETE FROM project_progress_records WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?)`,
 			`DELETE FROM project_issues WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?)`,
 			`DELETE FROM project_plans WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?)`,
-			`DELETE FROM audit_logs WHERE (project_id=(SELECT project_id FROM projects WHERE project_name=?) OR (project_id='' AND project_name=?)) AND object_type IN ('project_plan','plan_node','plan_action','workflow_status','workflow_followup','issue','status')`,
+			`DELETE FROM audit_logs WHERE (project_id=(SELECT project_id FROM projects WHERE project_name=?) OR (project_id='' AND project_name=?)) AND object_type IN ('project_plan','plan_node','plan_action','workflow_status','workflow_followup','issue','progress')`,
 		} {
 			args := []any{p.ProjectName}
 			if strings.Contains(q, "OR issue_id") || strings.Contains(q, "DELETE FROM audit_logs") {
@@ -124,33 +217,7 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	now := nowPlan()
-	specs := applicationNodes
-	status, appResult, choice := "申报中", "", ""
-	completedCode := ""
-	switch in.Stage {
-	case "execution":
-		specs, status, appResult, choice = executionNodes, "执行中", "成功", "需要执行"
-	case "acceptance":
-		specs, status, appResult, choice = executionNodes[len(executionNodes)-1:], "执行中", "成功", "需要执行"
-	case "accepted":
-		acceptance := executionNodes[len(executionNodes)-1]
-		acceptance.actions = nil // Do not invent historical work plans for completed work.
-		specs = []standardNodeSpec{acceptance, evaluationNode}
-		status, appResult, choice, completedCode = "已验收，待评价", "成功", "需要执行", "acceptance"
-	case "application_success":
-		if in.ExecutionChoice == "需要执行" {
-			specs, status = executionNodes, "执行中"
-		} else {
-			result := applicationNodes[len(applicationNodes)-1]
-			result.actions = nil
-			specs, completedCode = []standardNodeSpec{result}, "application_result"
-			status = "申报成功，待确认是否执行"
-			if in.ExecutionChoice == "无需执行" {
-				status = "已完成"
-			}
-		}
-		appResult, choice = "成功", in.ExecutionChoice
-	}
+	specs, status, appResult, choice, completedCode := definition.specs, definition.status, definition.appResult, definition.choice, definition.completedCode
 	res, err := tx.Exec(`INSERT INTO project_plans(project_id,template_name,created_by,created_at,updated_by,updated_at) VALUES(?,'标准项目流程',?,?,?,?)`, p.ID, u.ID, now, u.ID, now)
 	if err != nil {
 		internal(w, err)
@@ -162,7 +229,7 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	stop := ""
-	if in.Stage == "accepted" {
+	if in.Stage == "accepted" || in.Terminated || in.Stage == "closed" {
 		stop = in.ActualDate
 	}
 	if _, err = tx.Exec(`INSERT INTO standard_workflows(plan_id,status,application_result,execution_choice,followup_start,followup_stop,followup_floor,followup_months) VALUES(?,?,?,?,?,?,?,3)`, planID, status, appResult, choice, p.EstablishmentDate, stop, now[:10]); err != nil {
@@ -187,15 +254,12 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 			}
 		}
 	}
-	if status != "已完成" && choice != "待确认" {
-		start := ""
-		if in.Stage == "accepted" {
-			start = in.ActualDate
-		}
-		if _, err = tx.Exec(`UPDATE plan_nodes SET status='进行中',actual_start_date=? WHERE id=(SELECT id FROM plan_nodes WHERE plan_id=? AND status='未开始' ORDER BY sort_order LIMIT 1)`, start, planID); err != nil {
-			internal(w, err)
-			return
-		}
+	// Initialization records the confirmed historical node only. The next
+	// node remains 未开始 until a user explicitly starts or completes it.
+	p, err = projectByID(tx, p.ID)
+	if err != nil {
+		internal(w, err)
+		return
 	}
 	if err = syncStandardPlanDates(tx, p, u.ID, now); err != nil {
 		internal(w, err)
@@ -209,7 +273,7 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 		internal(w, err)
 		return
 	}
-	if err = insertAudit(tx, p.ProjectName, "workflow_status", p.ID, "confirm", u.ID, nil, map[string]any{"status": status, "effectiveDate": now[:10]}); err != nil {
+	if err = confirmProjectStatus(tx, p.ID, definition.projectStatus, now[:10], u.ID); err != nil {
 		internal(w, err)
 		return
 	}

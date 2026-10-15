@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// Workflow metadata is additive: existing plans and their business history are retained.
+// Standard workflows and periodic followups share the current project model.
 type StandardWorkflow struct {
 	Status            string             `json:"status"`
 	ApplicationResult string             `json:"applicationResult"`
@@ -38,6 +38,7 @@ type standardNodeSpec struct {
 
 var applicationNodes = []standardNodeSpec{
 	{"reporting", "申报", "申报报备", []string{"准备报备材料", "提交报备", "记录报备结果"}},
+	{"duplication_check", "申报", "查重", []string{"准备查重材料", "开展查重", "记录查重结果"}},
 	{"decision", "申报", "申报决策", []string{"准备决策材料", "开展决策", "记录决策结论"}},
 	{"submission", "申报", "正式提交", []string{"准备申报材料", "正式提交申报", "留存提交依据"}},
 	{"application_result", "申报", "申报结果", []string{"跟踪申报结果", "记录结果及依据"}},
@@ -51,7 +52,7 @@ var executionNodes = []standardNodeSpec{
 }
 var evaluationNode = standardNodeSpec{"evaluation", "验收", "评价", []string{"收集评价材料", "记录评价结果"}}
 
-func (s *Server) installWorkflowSchema() error {
+func installWorkflowSchema(db schemaDatabase) error {
 	for _, field := range []struct{ table, name, definition string }{
 		{"plan_nodes", "standard_code", "TEXT NOT NULL DEFAULT ''"},
 		{"plan_nodes", "event_reason", "TEXT NOT NULL DEFAULT ''"},
@@ -59,16 +60,16 @@ func (s *Server) installWorkflowSchema() error {
 		{"plan_actions", "standard", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var count int
-		if err := s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?", field.table, field.name).Scan(&count); err != nil {
+		if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?", field.table, field.name).Scan(&count); err != nil {
 			return err
 		}
 		if count == 0 {
-			if _, err := s.db.Exec("ALTER TABLE " + field.table + " ADD COLUMN " + field.name + " " + field.definition); err != nil {
+			if _, err := db.Exec("ALTER TABLE " + field.table + " ADD COLUMN " + field.name + " " + field.definition); err != nil {
 				return err
 			}
 		}
 	}
-	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS standard_workflows(
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS standard_workflows(
  plan_id INTEGER PRIMARY KEY REFERENCES project_plans(id) ON DELETE CASCADE,
  status TEXT NOT NULL DEFAULT '申报中', application_result TEXT NOT NULL DEFAULT '', execution_choice TEXT NOT NULL DEFAULT '',
  followup_months INTEGER NOT NULL DEFAULT 3, followup_start TEXT NOT NULL DEFAULT '', followup_stop TEXT NOT NULL DEFAULT '', followup_floor TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1);
@@ -81,10 +82,65 @@ func (s *Server) installWorkflowSchema() error {
 	if err != nil {
 		return err
 	}
-	if err = s.installWorkflowInitializationSchema(); err != nil {
+	if err = installWorkflowInitializationSchema(db); err != nil {
 		return err
 	}
-	return s.installFollowupNodes()
+	return installDuplicationCheckNodes(db)
+}
+
+// Extend existing application workflows once. Projects already beyond reporting
+// retain their recorded progress; the added historical step has no invented date.
+func installDuplicationCheckNodes(db schemaDatabase) error {
+	rows, err := db.Query(`SELECT n.plan_id,n.sort_order,n.created_by,
+ EXISTS(SELECT 1 FROM plan_nodes later WHERE later.plan_id=n.plan_id AND later.sort_order>n.sort_order AND later.standard_code IN ('decision','submission','application_result') AND later.status<>'未开始')
+ FROM plan_nodes n JOIN standard_workflows w ON w.plan_id=n.plan_id
+ WHERE n.standard_code='reporting' AND w.status='申报中'
+ AND NOT EXISTS(SELECT 1 FROM plan_nodes c WHERE c.plan_id=n.plan_id AND c.standard_code='duplication_check')`)
+	if err != nil {
+		return err
+	}
+	type candidate struct {
+		planID   int64
+		order    int
+		account  string
+		advanced bool
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err = rows.Scan(&c.planID, &c.order, &c.account, &c.advanced); err != nil {
+			rows.Close()
+			return err
+		}
+		candidates = append(candidates, c)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, c := range candidates {
+		now := nowPlan()
+		if _, err = db.Exec("UPDATE plan_nodes SET sort_order=sort_order+1,version=version+1 WHERE plan_id=? AND sort_order>?", c.planID, c.order); err != nil {
+			return err
+		}
+		if err = insertStandardNodes(db, c.planID, applicationNodes[1:2], c.order+1, c.account, now); err != nil {
+			return err
+		}
+		if c.advanced {
+			reason := "新增查重节点前已推进至申报决策或后续节点，保留历史进度"
+			if _, err = db.Exec("UPDATE plan_nodes SET status='已取消',skipped=1,cancelled_reason=? WHERE plan_id=? AND standard_code='duplication_check'", reason, c.planID); err != nil {
+				return err
+			}
+			if _, err = db.Exec("UPDATE plan_actions SET status='已跳过',result=? WHERE node_id IN (SELECT id FROM plan_nodes WHERE plan_id=? AND standard_code='duplication_check')", reason, c.planID); err != nil {
+				return err
+			}
+		}
+		if _, err = db.Exec("UPDATE standard_workflows SET version=version+1 WHERE plan_id=?", c.planID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func insertStandardNodes(db projectExecer, planID int64, specs []standardNodeSpec, order int, account, now string) error {
@@ -107,6 +163,9 @@ func insertStandardNodes(db projectExecer, planID int64, specs []standardNodeSpe
 }
 
 func initializeWorkflow(db projectExecer, p Project) error {
+	if acceptedProject(p) {
+		return initializeAcceptedPlan(db, p)
+	}
 	res, err := db.Exec(`INSERT INTO project_plans(project_id,template_name,created_by,created_at,updated_by,updated_at) VALUES(?,'标准项目流程',?,?,?,?)`, p.ID, p.CreatedBy, p.CreatedAt, p.CreatedBy, p.CreatedAt)
 	if err != nil {
 		return err
@@ -228,9 +287,24 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 		badRequest(w, "节点状态无效")
 		return
 	}
-	if (old.Status == "未开始" && in.Status != old.Status) || (endedNode(old.Status) && in.Status != old.Status) || (old.Status != "未开始" && in.Status == "未开始") {
+	if (endedNode(old.Status) && in.Status != old.Status) || (old.Status != "未开始" && in.Status == "未开始") {
 		badRequest(w, "主节点必须按顺序推进，已结束节点不能重新推进")
 		return
+	}
+	if old.Status == "未开始" && in.Status != old.Status {
+		var pendingBefore int
+		if err = tx.QueryRow("SELECT COUNT(*) FROM plan_nodes WHERE plan_id=? AND sort_order<? AND standard_code NOT LIKE 'followup_%' AND status NOT IN ('已完成','已跳过','已取消')", old.PlanID, old.SortOrder).Scan(&pendingBefore); err != nil {
+			internal(w, err)
+			return
+		}
+		if pendingBefore > 0 {
+			badRequest(w, "主节点必须按顺序推进")
+			return
+		}
+		if in.Status != "已完成" {
+			badRequest(w, "未开始节点只能在确认完成时直接结束")
+			return
+		}
 	}
 	if endedNode(old.Status) && in.ActualEndDate != old.ActualEndDate {
 		badRequest(w, "已结束节点的实际日期不能通过普通编辑改写")
@@ -375,6 +449,9 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 		}
 		wfStatus = "已验收，待评价"
 	}
+	if newlyEnded && old.StandardCode == "closing" && in.Status == "已完成" {
+		wfStatus = "已结题，待验收"
+	}
 	if newlyEnded && old.StandardCode == "evaluation" {
 		wfStatus = "已完成"
 	}
@@ -395,18 +472,8 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 		internal(w, err)
 		return
 	}
-	advance := newlyEnded || (old.StandardCode == "application_result" && choice == "需要执行")
-	if advance && wfStatus != "已完成" && appResult != "失败" {
-		nextStart := in.ActualEndDate
-		if in.Status == "已跳过" {
-			nextStart = old.ActualStartDate
-		}
-		_, err = tx.Exec(`UPDATE plan_nodes SET status='进行中',actual_start_date=?,updated_by=?,updated_at=?,version=version+1 WHERE id=(SELECT id FROM plan_nodes WHERE plan_id=? AND sort_order>? AND status='未开始' AND standard_code NOT LIKE 'followup_%' ORDER BY sort_order,id LIMIT 1) AND NOT EXISTS(SELECT 1 FROM plan_nodes WHERE plan_id=? AND status IN ('进行中','已阻塞') AND standard_code NOT LIKE 'followup_%')`, nextStart, u.ID, now, old.PlanID, old.SortOrder, old.PlanID)
-		if err != nil {
-			internal(w, err)
-			return
-		}
-	}
+	// Completing a node does not start the next node. The next node remains
+	// 未开始 until a user explicitly begins it.
 	if newlyEnded && old.StandardCode == "establishment" && in.Status == "已完成" {
 		if _, err = tx.Exec("UPDATE standard_workflows SET followup_start=CASE WHEN followup_start='' THEN ? ELSE followup_start END WHERE plan_id=?", in.ActualEndDate, old.PlanID); err != nil {
 			internal(w, err)
@@ -431,12 +498,33 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 		internal(w, err)
 		return
 	}
-	if newlyEnded || (old.StandardCode == "application_result" && originalChoice != choice) {
+	projectStatus := ""
+	if old.StandardCode == "application_result" && (newlyEnded || originalChoice != choice) {
+		if appResult == "失败" {
+			projectStatus = "申报失败"
+		} else if appResult == "成功" {
+			projectStatus = "申报成功"
+			if choice == "需要执行" {
+				projectStatus = "执行中"
+			} else if choice == "无需执行" {
+				projectStatus = "已完成"
+			}
+		}
+	}
+	if newlyEnded && in.Status == "已完成" {
+		switch old.StandardCode {
+		case "closing":
+			projectStatus = "已结题"
+		case "acceptance":
+			projectStatus = "已验收"
+		}
+	}
+	if projectStatus != "" {
 		effective := in.ActualEndDate
 		if !newlyEnded || effective == "" {
 			effective = today
 		}
-		if err = insertAudit(tx, projectName, "workflow_status", projectID, "confirm", u.ID, nil, map[string]any{"status": wfStatus, "effectiveDate": effective}); err != nil {
+		if err = confirmProjectStatus(tx, projectID, projectStatus, effective, u.ID); err != nil {
 			internal(w, err)
 			return
 		}
@@ -498,18 +586,14 @@ func (s *Server) insertWorkflowEvent(w http.ResponseWriter, r *http.Request, in 
 		return
 	}
 	// Historical events use progress records so inserting a node cannot reverse active work.
-	if b.Status != "未开始" {
-		badRequest(w, "后节点已开展，请补录历史进展或在后续区间插入事件节点")
-		return
-	}
 	if _, err = tx.Exec("UPDATE plan_nodes SET sort_order=sort_order+1,updated_by=?,updated_at=?,version=version+1 WHERE plan_id=? AND sort_order>=?", u.ID, now, planID, b.SortOrder); err != nil {
 		internal(w, err)
 		return
 	}
+	// Inserting an event never starts it automatically. This also permits
+	// inserting a not-yet-occurred event between a completed node and the
+	// following current node.
 	nodeStatus, start := "未开始", ""
-	if endedNode(a.Status) {
-		nodeStatus, start = "进行中", a.ActualEndDate
-	}
 	res, err := tx.Exec(`INSERT INTO plan_nodes(plan_id,phase,name,sort_order,planned_end_date,status,actual_start_date,event_reason,created_by,created_at,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, planID, b.Phase, strings.TrimSpace(in.Name), b.SortOrder, in.PlannedEndDate, nodeStatus, start, strings.TrimSpace(in.EventReason), u.ID, now, u.ID, now)
 	if err != nil {
 		internal(w, err)
@@ -533,6 +617,90 @@ func (s *Server) insertWorkflowEvent(w http.ResponseWriter, r *http.Request, in 
 		return
 	}
 	s.writeProjectPlan(w, in.ProjectID)
+}
+
+type cancelPlanNodeInput struct {
+	Version int64  `json:"version"`
+	Reason  string `json:"reason"`
+}
+
+// cancelPlanNode keeps the node and its history while removing it from the
+// active route. Standard nodes are immutable; custom events and followups can
+// be revoked with an explicit reason.
+func (s *Server) cancelPlanNode(w http.ResponseWriter, r *http.Request) {
+	id, err := recordID(r)
+	if err != nil || id < 1 {
+		badRequest(w, "节点编号无效")
+		return
+	}
+	var in cancelPlanNodeInput
+	if decode(r, &in) != nil || strings.TrimSpace(in.Reason) == "" {
+		badRequest(w, "请填写撤销原因")
+		return
+	}
+	u, _ := s.auth(r)
+	now := nowPlan()
+	tx, err := s.db.Begin()
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback()
+	var planID int64
+	var projectID, projectName, code, status string
+	var version int64
+	err = tx.QueryRow(`SELECT n.plan_id,p.project_id,j.project_name,n.standard_code,n.status,n.version
+FROM plan_nodes n JOIN project_plans p ON p.id=n.plan_id JOIN projects j ON j.project_id=p.project_id WHERE n.id=?`, id).
+		Scan(&planID, &projectID, &projectName, &code, &status, &version)
+	if err != nil {
+		notFound(w, "节点不存在")
+		return
+	}
+	if code != "" && !strings.HasPrefix(code, "followup_") {
+		badRequest(w, "标准节点不能撤销作废")
+		return
+	}
+	if version != in.Version {
+		conflict(w, "节点已被其他用户修改")
+		return
+	}
+	if status == "已完成" || status == "已取消" || status == "已跳过" {
+		badRequest(w, "已结束节点不能撤销作废")
+		return
+	}
+	if strings.HasPrefix(code, "followup_") {
+		followupID := followupNodeID(code)
+		if followupID < 1 {
+			badRequest(w, "周期跟进节点无效")
+			return
+		}
+		if _, err = tx.Exec(`UPDATE workflow_followups SET status='已跳过',result=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, strings.TrimSpace(in.Reason), u.ID, now, followupID, in.Version); err != nil {
+			internal(w, err)
+			return
+		}
+		if err = syncFollowupNodes(tx, planID, u.ID, now); err != nil {
+			internal(w, err)
+			return
+		}
+	} else {
+		if _, err = tx.Exec(`UPDATE plan_nodes SET status='已取消',cancelled_reason=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, strings.TrimSpace(in.Reason), u.ID, now, id, in.Version); err != nil {
+			internal(w, err)
+			return
+		}
+		if _, err = tx.Exec(`UPDATE plan_actions SET status='已取消',result=?,updated_by=?,updated_at=?,version=version+1 WHERE node_id=? AND status NOT IN ('已完成','已跳过','已取消')`, strings.TrimSpace(in.Reason), id, u.ID, now); err != nil {
+			internal(w, err)
+			return
+		}
+	}
+	if err = insertAudit(tx, projectName, "plan_node", strconv.FormatInt(id, 10), "cancel", u.ID, map[string]any{"status": status, "version": version}, map[string]any{"status": "已取消", "reason": strings.TrimSpace(in.Reason)}); err != nil {
+		internal(w, err)
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		internal(w, err)
+		return
+	}
+	s.writeProjectPlan(w, projectID)
 }
 
 // Month arithmetic is anchored to the original day and clamps month ends, avoiding drift.
@@ -564,15 +732,19 @@ func generateWorkflowFollowups(tx *sql.Tx, planID int64, account, now string) er
 		return err
 	}
 	today := time.Now().Format("2006-01-02")
-	var closing string
-	err = tx.QueryRow(`SELECT CASE WHEN status='已完成' AND actual_end_date<>'' THEN actual_end_date ELSE planned_end_date END
- FROM plan_nodes WHERE plan_id=? AND standard_code='closing'`, planID).Scan(&closing)
+	var closing, closingStatus, actualClosing string
+	err = tx.QueryRow(`SELECT status, actual_end_date, CASE WHEN status='已完成' AND actual_end_date<>'' THEN actual_end_date ELSE planned_end_date END
+ FROM plan_nodes WHERE plan_id=? AND standard_code='closing'`, planID).Scan(&closingStatus, &actualClosing, &closing)
 	if err == sql.ErrNoRows {
 		// Histories initialized at acceptance have no execution interval to schedule.
 		return syncFollowupNodes(tx, planID, account, now)
 	}
 	if err != nil {
 		return err
+	}
+	// Completed closing leaves no future execution work, even if its date is unknown.
+	if closingStatus == "已完成" && actualClosing == "" {
+		return syncFollowupNodes(tx, planID, account, now)
 	}
 	if closing != "" {
 		// A shortened plan removes future periods that have not started.
@@ -894,13 +1066,7 @@ func syncStandardNodeDates(tx *sql.Tx, projectID string, old, in PlanNode, accou
 		return nil
 	}
 	next.UpdatedBy, next.UpdatedAt, next.Version = account, now, p.Version+1
-	if _, err = tx.Exec("UPDATE projects SET application_date=?,success_date=?,acceptance_date=?,planned_end_date=?,updated_by=?,updated_at=?,version=version+1 WHERE project_id=?", next.ApplicationDate, next.SuccessDate, next.AcceptanceDate, next.PlannedEndDate, account, now, projectID); err != nil {
-		return err
-	}
-	if err = saveProjectExtras(tx, next); err != nil {
-		return err
-	}
-	if err = syncLifecyclePlan(tx, next, account, now); err != nil {
+	if _, err = updateProjectRecord(tx, next, p.Version); err != nil {
 		return err
 	}
 	return insertAudit(tx, p.ProjectName, "project", projectID, "sync_standard_node", account, p, next)

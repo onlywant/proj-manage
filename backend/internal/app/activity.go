@@ -10,11 +10,22 @@ import (
 	"time"
 )
 
-// Progress uses the existing status record, with optional node and issue links.
+// Progress records actual work, with optional node and issue links.
 type ProgressRecord struct {
-	StatusRecord
-	NodeID  *int64 `json:"nodeId"`
-	IssueID *int64 `json:"issueId"`
+	ID               int64  `json:"id"`
+	ProjectID        string `json:"projectId"`
+	RecordedAt       string `json:"recordedAt"`
+	CurrentSituation string `json:"currentSituation"`
+	ActionTaken      string `json:"actionTaken"`
+	ActionResult     string `json:"actionResult"`
+	NextPlan         string `json:"nextPlan"`
+	CreatedBy        string `json:"createdBy"`
+	CreatedAt        string `json:"createdAt"`
+	UpdatedBy        string `json:"updatedBy"`
+	UpdatedAt        string `json:"updatedAt"`
+	Version          int64  `json:"version"`
+	NodeID           *int64 `json:"nodeId"`
+	IssueID          *int64 `json:"issueId"`
 }
 
 type ProjectIssue struct {
@@ -39,97 +50,101 @@ type ProjectIssue struct {
 	Version            int64  `json:"version"`
 }
 
-func (s *Server) installActivitySchema() error {
-	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS project_issues(
- id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL,
- payload TEXT NOT NULL CHECK(json_valid(payload)), version INTEGER NOT NULL DEFAULT 1);
- CREATE INDEX IF NOT EXISTS idx_issues_project ON project_issues(project_id);
- CREATE TABLE IF NOT EXISTS progress_links(
- status_id INTEGER PRIMARY KEY REFERENCES project_status_records(id) ON DELETE CASCADE,
- node_id INTEGER REFERENCES plan_nodes(id) ON DELETE SET NULL,
- issue_id INTEGER REFERENCES project_issues(id));
- CREATE INDEX IF NOT EXISTS idx_progress_links_node ON progress_links(node_id);
- CREATE INDEX IF NOT EXISTS idx_progress_links_issue ON progress_links(issue_id);
- CREATE TRIGGER IF NOT EXISTS delete_project_issues AFTER DELETE ON projects BEGIN
- DELETE FROM progress_links WHERE issue_id IN (SELECT id FROM project_issues WHERE project_id=OLD.project_id);
- DELETE FROM project_issues WHERE project_id=OLD.project_id; END;`)
-	return err
+func installActivitySchema(db schemaDatabase) error {
+	_, e := db.Exec(`
+ CREATE TABLE IF NOT EXISTS project_issues(id INTEGER PRIMARY KEY AUTOINCREMENT,project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,payload TEXT NOT NULL CHECK(json_valid(payload)),version INTEGER NOT NULL DEFAULT 1);
+ CREATE TABLE IF NOT EXISTS project_progress_records(id INTEGER PRIMARY KEY AUTOINCREMENT,project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,recorded_at TEXT NOT NULL,current_situation TEXT NOT NULL,action_taken TEXT NOT NULL DEFAULT '',action_result TEXT NOT NULL DEFAULT '',next_plan TEXT NOT NULL DEFAULT '',created_by TEXT NOT NULL,created_at TEXT NOT NULL,updated_by TEXT NOT NULL,updated_at TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 1);
+ CREATE INDEX IF NOT EXISTS idx_progress_project_date ON project_progress_records(project_id,recorded_at,id);
+ CREATE TABLE IF NOT EXISTS progress_links(record_id INTEGER PRIMARY KEY REFERENCES project_progress_records(id) ON DELETE CASCADE,node_id INTEGER REFERENCES plan_nodes(id) ON DELETE SET NULL,issue_id INTEGER REFERENCES project_issues(id) ON DELETE CASCADE);
+ `)
+	return e
 }
 
-func (s *Server) activityRoutes() {
-	s.mux.HandleFunc("GET /api/project/activity", s.requireProjectDate(s.projectActivity))
-	s.mux.HandleFunc("POST /api/project/activity", s.requireProjectDate(s.saveProgressRecord))
-	s.mux.HandleFunc("PUT /api/project/issues/{id}", s.requireProjectDate(s.updateProjectIssue))
-}
+const progressCols = "id,project_id,recorded_at,current_situation,action_taken,action_result,next_plan,created_by,created_at,updated_by,updated_at,version"
 
-func (s *Server) projectActivity(w http.ResponseWriter, r *http.Request) {
-	p, err := s.getProject(r.URL.Query().Get("projectName"), requestProjectDate(r))
-	if err != nil {
-		notFound(w, "项目不存在")
-		return
+func scanProgress(row scanner) (ProgressRecord, error) {
+	var v ProgressRecord
+	e := row.Scan(&v.ID, &v.ProjectID, &v.RecordedAt, &v.CurrentSituation, &v.ActionTaken, &v.ActionResult, &v.NextPlan, &v.CreatedBy, &v.CreatedAt, &v.UpdatedBy, &v.UpdatedAt, &v.Version)
+	return v, e
+}
+func fetchProgress(db businessReader, id string) ([]ProgressRecord, error) {
+	rows, e := db.Query("SELECT "+progressCols+" FROM project_progress_records WHERE project_id=? ORDER BY recorded_at DESC,id DESC", id)
+	if e != nil {
+		return nil, e
 	}
-	statuses, err := s.fetchStatuses(p.ProjectName, p.SuccessDate)
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	rows, err := s.db.Query(`SELECT l.status_id,l.node_id,l.issue_id FROM progress_links l JOIN project_status_records s ON s.id=l.status_id WHERE s.project_name=?`, p.ProjectName)
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	links := map[int64]ProgressRecord{}
+	out := []ProgressRecord{}
 	for rows.Next() {
-		var id int64
-		var v ProgressRecord
-		if err = rows.Scan(&id, &v.NodeID, &v.IssueID); err != nil {
+		v, err := scanProgress(rows)
+		if err != nil {
 			rows.Close()
-			internal(w, err)
-			return
+			return nil, err
 		}
-		links[id] = v
+		out = append(out, v)
 	}
-	err = rows.Err()
+	e = rows.Err()
 	rows.Close()
-	if err != nil {
-		internal(w, err)
-		return
+	if e != nil {
+		return nil, e
 	}
-	records := make([]ProgressRecord, 0, len(statuses))
-	for _, v := range statuses {
-		linked := links[v.ID]
-		linked.StatusRecord = v
-		records = append(records, linked)
+	for i := range out {
+		e = db.QueryRow("SELECT node_id,issue_id FROM progress_links WHERE record_id=?", out[i].ID).Scan(&out[i].NodeID, &out[i].IssueID)
+		if e != nil && e != sql.ErrNoRows {
+			return nil, e
+		}
 	}
-	issues := []ProjectIssue{}
-	rows, err = s.db.Query("SELECT id,payload,version FROM project_issues WHERE project_id=? ORDER BY id DESC", p.ID)
-	if err != nil {
-		internal(w, err)
-		return
+	return out, nil
+}
+func fetchActivity(db businessReader, id string) (ProjectActivity, error) {
+	out := ProjectActivity{Issues: []ProjectIssue{}}
+	var e error
+	out.Records, e = fetchProgress(db, id)
+	if e != nil {
+		return out, e
+	}
+	rows, e := db.Query("SELECT id,payload,version FROM project_issues WHERE project_id=? ORDER BY id DESC", id)
+	if e != nil {
+		return out, e
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var v ProjectIssue
 		var raw string
-		var id, version int64
-		if err = rows.Scan(&id, &raw, &version); err != nil {
-			internal(w, err)
-			return
+		var recordID, version int64
+		if e = rows.Scan(&recordID, &raw, &version); e != nil {
+			return out, e
 		}
-		if err = json.Unmarshal([]byte(raw), &v); err != nil {
-			internal(w, err)
-			return
+		if e = json.Unmarshal([]byte(raw), &v); e != nil {
+			return out, e
 		}
-		v.ID, v.Version = id, version
-		issues = append(issues, v)
+		v.ID, v.Version = recordID, version
+		out.Issues = append(out.Issues, v)
 	}
-	if err = rows.Err(); err != nil {
-		internal(w, err)
+	return out, rows.Err()
+}
+func (s *Server) projectActivity(w http.ResponseWriter, r *http.Request) {
+	out, e := fetchActivity(s.db, r.URL.Query().Get("projectId"))
+	if e != nil {
+		internal(w, e)
 		return
 	}
-	jsonOut(w, 200, map[string]any{"records": records, "issues": issues})
+	jsonOut(w, 200, out)
 }
-
+func validProgress(v *ProgressRecord) error {
+	t, e := time.Parse(time.RFC3339Nano, v.RecordedAt)
+	if e != nil {
+		return fmt.Errorf("推进时间格式无效")
+	}
+	if t.In(exportZone).Format("2006-01-02") > time.Now().In(exportZone).Format("2006-01-02") {
+		return fmt.Errorf("业务日期不能晚于今天")
+	}
+	v.RecordedAt = t.In(exportZone).Format(time.RFC3339Nano)
+	for _, s := range []string{v.CurrentSituation, v.ActionTaken, v.ActionResult, v.NextPlan} {
+		if len([]rune(s)) > 10000 {
+			return fmt.Errorf("单项文字最多10000字")
+		}
+	}
+	return nil
+}
 func activityNode(tx *sql.Tx, projectID string, id *int64) error {
 	if id == nil {
 		return nil
@@ -158,7 +173,7 @@ func validateIssue(tx *sql.Tx, v ProjectIssue) error {
 	if strings.TrimSpace(v.Description) == "" {
 		return fmt.Errorf("请填写问题描述")
 	}
-	if !validDate(v.RaisedDate, true) || v.RaisedDate > time.Now().Format("2006-01-02") || !validDate(v.PlannedResolveDate, false) {
+	if !validDate(v.RaisedDate, true) || v.RaisedDate > todayBusiness() || !validDate(v.PlannedResolveDate, false) {
 		return fmt.Errorf("问题日期无效，提出日期不能晚于今天")
 	}
 	if v.PlannedResolveDate != "" && v.PlannedResolveDate < v.RaisedDate {
@@ -167,7 +182,7 @@ func validateIssue(tx *sql.Tx, v ProjectIssue) error {
 	if v.Status != "未解决" && v.Status != "处理中" && v.Status != "已解决" {
 		return fmt.Errorf("问题状态无效")
 	}
-	if v.Status == "已解决" && (!validDate(v.ActualResolveDate, true) || v.ActualResolveDate < v.RaisedDate || v.ActualResolveDate > time.Now().Format("2006-01-02") || strings.TrimSpace(v.Resolution) == "") {
+	if v.Status == "已解决" && (!validDate(v.ActualResolveDate, true) || v.ActualResolveDate < v.RaisedDate || v.ActualResolveDate > todayBusiness() || strings.TrimSpace(v.Resolution) == "") {
 		return fmt.Errorf("解决问题须填写处理结果和不早于提出日期、不晚于今天的实际解决日期")
 	}
 	if err := activityNode(tx, v.ProjectID, v.NodeID); err != nil {
@@ -175,7 +190,7 @@ func validateIssue(tx *sql.Tx, v ProjectIssue) error {
 	}
 	if v.TopicID != "" {
 		var found int
-		err := tx.QueryRow(`SELECT 1 FROM detail_record_revisions WHERE project_id=? AND record_id=? AND kind='topic' LIMIT 1`, v.ProjectID, v.TopicID).Scan(&found)
+		err := tx.QueryRow(`SELECT 1 FROM project_topics WHERE project_id=? AND record_id=? LIMIT 1`, v.ProjectID, v.TopicID).Scan(&found)
 		if err != nil {
 			return fmt.Errorf("关联课题不属于当前项目")
 		}
@@ -205,7 +220,7 @@ func storeIssue(tx *sql.Tx, v *ProjectIssue, expected int64) error {
 
 func (s *Server) saveProgressRecord(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth(r)
-	p, err := s.getProject(r.URL.Query().Get("projectName"), requestProjectDate(r))
+	p, err := projectByID(s.db, r.URL.Query().Get("projectId"))
 	if err != nil {
 		notFound(w, "项目不存在")
 		return
@@ -222,16 +237,16 @@ func (s *Server) saveProgressRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v := in.Record
-	v.ProjectName, v.SuccessDate = p.ProjectName, p.SuccessDate
+	v.ProjectID = p.ID
 	if strings.TrimSpace(v.CurrentSituation) == "" {
 		badRequest(w, "请填写本次进展")
 		return
 	}
-	if err = validStatus(&v.StatusRecord); err != nil {
+	if err = validProgress(&v); err != nil {
 		badRequest(w, err.Error())
 		return
 	}
-	if v.RecordedAt[:10] > time.Now().Format("2006-01-02") {
+	if v.RecordedAt[:10] > todayBusiness() {
 		badRequest(w, "业务日期不能晚于今天")
 		return
 	}
@@ -324,20 +339,20 @@ func (s *Server) saveProgressRecord(w http.ResponseWriter, r *http.Request) {
 	var before *ProgressRecord
 	if v.ID == 0 {
 		v.CreatedBy, v.CreatedAt, v.Version = u.ID, now, 1
-		res, e := tx.Exec(`INSERT INTO project_status_records(project_name,project_success_date,recorded_at,stage,risk_level,needs_attention,current_situation,risk_description,action_taken,action_result,next_plan,risk_closed_date,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, v.ProjectName, v.SuccessDate, v.RecordedAt, v.Stage, v.RiskLevel, v.NeedsAttention, v.CurrentSituation, v.RiskDescription, v.ActionTaken, v.ActionResult, v.NextPlan, v.RiskClosedDate, u.ID, now, u.ID, now)
+		res, e := tx.Exec(`INSERT INTO project_progress_records(project_id,recorded_at,current_situation,action_taken,action_result,next_plan,created_by,created_at,updated_by,updated_at,version) VALUES(?,?,?,?,?,?,?,?,?,?,1)`, p.ID, v.RecordedAt, v.CurrentSituation, v.ActionTaken, v.ActionResult, v.NextPlan, u.ID, now, u.ID, now)
 		if e != nil {
 			internal(w, e)
 			return
 		}
 		v.ID, err = res.LastInsertId()
 	} else {
-		old, e := scanStatus(tx.QueryRow("SELECT "+statusCols+" FROM project_status_records WHERE id=? AND project_name=?", v.ID, p.ProjectName))
+		old, e := scanProgress(tx.QueryRow("SELECT "+progressCols+" FROM project_progress_records WHERE id=? AND project_id=?", v.ID, p.ID))
 		if e != nil {
 			notFound(w, "进展记录不存在")
 			return
 		}
-		oldRecord := ProgressRecord{StatusRecord: old}
-		e = tx.QueryRow("SELECT node_id,issue_id FROM progress_links WHERE status_id=?", v.ID).Scan(&oldRecord.NodeID, &oldRecord.IssueID)
+		oldRecord := old
+		e = tx.QueryRow("SELECT node_id,issue_id FROM progress_links WHERE record_id=?", v.ID).Scan(&oldRecord.NodeID, &oldRecord.IssueID)
 		if e != nil && e != sql.ErrNoRows {
 			internal(w, e)
 			return
@@ -348,7 +363,7 @@ func (s *Server) saveProgressRecord(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		v.CreatedBy, v.CreatedAt = old.CreatedBy, old.CreatedAt
-		v.Stage, v.RiskLevel, v.NeedsAttention, v.RiskDescription, v.RiskClosedDate = old.Stage, old.RiskLevel, old.NeedsAttention, old.RiskDescription, old.RiskClosedDate
+
 		if in.ResolveIssue {
 			badRequest(w, "请通过新增跟进解决问题，保留原有历史")
 			return
@@ -368,7 +383,7 @@ func (s *Server) saveProgressRecord(w http.ResponseWriter, r *http.Request) {
 			}
 			issueChanged = true
 		}
-		res, e := tx.Exec(`UPDATE project_status_records SET recorded_at=?,current_situation=?,action_taken=?,action_result=?,next_plan=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, v.RecordedAt, v.CurrentSituation, v.ActionTaken, v.ActionResult, v.NextPlan, u.ID, now, v.ID, v.Version)
+		res, e := tx.Exec(`UPDATE project_progress_records SET recorded_at=?,current_situation=?,action_taken=?,action_result=?,next_plan=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, v.RecordedAt, v.CurrentSituation, v.ActionTaken, v.ActionResult, v.NextPlan, u.ID, now, v.ID, v.Version)
 		if e != nil {
 			internal(w, e)
 			return
@@ -392,7 +407,7 @@ func (s *Server) saveProgressRecord(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, err = tx.Exec(`INSERT INTO progress_links(status_id,node_id,issue_id) VALUES(?,?,?) ON CONFLICT(status_id) DO UPDATE SET node_id=excluded.node_id,issue_id=excluded.issue_id`, v.ID, v.NodeID, v.IssueID); err != nil {
+	if _, err = tx.Exec(`INSERT INTO progress_links(record_id,node_id,issue_id) VALUES(?,?,?) ON CONFLICT(record_id) DO UPDATE SET node_id=excluded.node_id,issue_id=excluded.issue_id`, v.ID, v.NodeID, v.IssueID); err != nil {
 		internal(w, err)
 		return
 	}
@@ -400,7 +415,7 @@ func (s *Server) saveProgressRecord(w http.ResponseWriter, r *http.Request) {
 	if before != nil {
 		action = "update"
 	}
-	if err = insertAudit(tx, p.ProjectName, "status", strconv.FormatInt(v.ID, 10), action, u.ID, before, v); err != nil {
+	if err = insertAudit(tx, p.ProjectName, "progress", strconv.FormatInt(v.ID, 10), action, u.ID, before, v); err != nil {
 		internal(w, err)
 		return
 	}
@@ -423,7 +438,7 @@ func (s *Server) saveProgressRecord(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) updateProjectIssue(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth(r)
-	p, err := s.getProject(r.URL.Query().Get("projectName"), requestProjectDate(r))
+	p, err := projectByID(s.db, r.URL.Query().Get("projectId"))
 	if err != nil {
 		notFound(w, "项目不存在")
 		return

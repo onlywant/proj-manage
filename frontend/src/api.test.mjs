@@ -13,19 +13,19 @@ const response = status => new Response(JSON.stringify({ error: '请求失败' }
 
 test('null response data stays null instead of becoming an envelope object', async () => {
   globalThis.fetch = async () => new Response(JSON.stringify({ data: null }))
-  assert.equal(await api.planTemplates(), null)
+  assert.equal(await api.users(), null)
 })
 
 test('detail exposes pending initialization and initialization submits explicit starting point and reset confirmation', async () => {
-  globalThis.fetch = async () => new Response(JSON.stringify({ data: { project: { id: 'p-history', projectName: '历史项目' }, workflowInitializationRequired: true } }))
-  const detail = await api.projectDetail('历史项目', '2026-10-13', '', 'p-history')
+  globalThis.fetch = async () => new Response(JSON.stringify({ data: { project: { projectId: 'p-history', projectName: '历史项目' }, workflowInitializationRequired: true } }))
+  const detail = await api.projectDetail('p-history', '2026-10-13')
   assert.equal(detail.workflowInitializationRequired, true)
   let sent, path, method
   globalThis.fetch = async (url, init) => {
     path = url; method = init.method; sent = JSON.parse(init.body)
     return new Response(JSON.stringify({ data: { id: 1, projectId: 'p-history', initializationRequired: false, nodes: [] } }))
   }
-  const input = { projectId: 'p-history', stage: 'accepted', actualDate: '', result: '已确认验收通过', evidence: '', version: 3, confirmReset: true }
+  const input = { projectId: 'p-history', stage: 'application_success', executionChoice: '需要执行', lastCompletedCode: 'establishment', evaluationCompleted: false, applicationFailed: false, terminated: false, actualDate: '', result: '已确认建项完成', evidence: '', version: 3, confirmReset: true }
   const plan = await api.initializeProjectWorkflow(input)
   assert.equal(path, '/api/project/plan')
   assert.equal(method, 'POST')
@@ -62,52 +62,42 @@ test('late unauthorized response cannot clear a newer login', async () => {
   assert.equal(expired, 1)
 })
 
-test('project budgets remain decimal strings in 万元 and health fields round trip', async () => {
-  let sent
-  globalThis.fetch = async (_path, init) => { sent = JSON.parse(init.body); return new Response(JSON.stringify({ data: sent })) }
-  const p = await api.createProject({ projectName: '预算', totalFunding: '3129.5903', companyNationalFunding: '0.123456', healthStatus: '有风险', healthReason: '交付不确定' })
-  assert.equal(sent.totalFunding, '3129.5903')
-  assert.equal(sent.companyNationalFunding, '0.123456')
-  assert.equal(p.healthStatus, '有风险')
-  assert.equal('totalFundingCents' in sent, false)
-})
 
-test('funding execution sends direct 万元 values and independent sources', async () => {
-  let sent
-  globalThis.fetch = async (_path, init) => { sent = JSON.parse(init.body); return new Response(JSON.stringify({ data: sent })) }
-  await api.createRecord('actuals', { projectName: '预算', metricCategory: '经费', fundingSource: 'matching', actualValue: 0.123456, occurredDate: '2026-09-24' })
-  assert.equal(sent.value, 0.123456)
-  assert.equal(sent.fundingSource, 'matching')
+test('project requests send current business fields and exclude removed fields', async () => {
+ let sent
+ globalThis.fetch = async (_path,init) => { sent=JSON.parse(init.body);return new Response(JSON.stringify({data:sent})) }
+ const p=await api.createProject({ projectName:'预算',totalFunding:'3129.5903',nationalFunding:'0.123456',healthStatus:'有风险',companyNationalFunding:'9',archived:true })
+ assert.equal(sent.totalFunding,'3129.5903')
+ assert.equal(p.nationalFunding,'0.123456')
+ for(const key of ['healthStatus','companyNationalFunding','archived']) assert.equal(key in sent,false)
 })
-
-test('progress update uses hidden identity and preserves named outcome units', async () => {
-  let sent, path
-  globalThis.fetch = async (url, init) => { path = url; sent = JSON.parse(init.body); return new Response(JSON.stringify({ data: {} })) }
-  await api.updateProgress('p-hidden', 7, [{ id: 12, name: '中期', plannedDate: '2026-10-08', status: '未开始', version: 2 }], [{ metricCategory: '成果', outcomeCategory: '专利', outcomeName: '发明专利', unit: '件', actualValue: 0, occurredDate: '2026-10-08' }], { recordedAt: '2026-10-08T12:00:00+08:00', projectStage: '中期', riskLevel: '无风险' })
-  assert.equal(new URL(path, 'http://localhost').searchParams.get('projectId'), 'p-hidden')
-  assert.equal(sent.version, 7)
-  assert.equal(sent.milestones[0].id, 12)
-  assert.equal(sent.actuals[0].value, 0)
-  assert.equal(sent.actuals[0].outcomeName, '发明专利')
-  assert.equal(sent.actuals[0].unit, '件')
-  assert.equal(sent.status.stage, '中期')
+test('funding modules preserve decimal precision, unknown amounts and stable IDs', async () => {
+ let sent,path
+ globalThis.fetch = async (url,init) => {path=url;sent=JSON.parse(init.body);return new Response(JSON.stringify({data:sent.record}))}
+ await api.saveModuleRecord('p-id',7,{id:'f-id',kind:'funding',topicId:'t-id',version:2,nationalBudget:'0.123456',nationalActual:'0',selfActual:''})
+ assert.equal(path,'/api/project/funding?projectId=p-id')
+ assert.equal(sent.version,7)
+ assert.deepEqual(sent.record,{id:'f-id',kind:'funding',topicId:'t-id',version:2,nationalBudget:'0.123456',nationalActual:'0',selfActual:''})
 })
-
-test('legacy success date metadata remains compatible with name-based requests', async () => {
-  const requests = []
-  globalThis.fetch = async (path, init = {}) => {
-    requests.push({ path, body: init.body ? JSON.parse(init.body) : null })
-    if (path === '/api/projects/export') return new Response('workbook')
-    return new Response(JSON.stringify({ data: { project: { projectName: '同名', successDate: '2024' } } }))
-  }
-  await api.projectDetail('同名', '2026-09-24', '2024')
-  await api.projectDetail('同名', '2026-09-24', '2025-06-01')
-  assert.equal(new URL(requests[0].path, 'http://localhost').searchParams.get('successDate'), '2024')
-  assert.equal(new URL(requests[1].path, 'http://localhost').searchParams.get('successDate'), '2025-06-01')
-  const projects = [{ projectName: '同名', successDate: '2024' }, { projectName: '同名', successDate: '2025-06-01' }]
-  await api.exportProjects(projects)
-  assert.deepEqual(requests[2].body.projects, projects)
-  await api.updateProject({ projectName: '同名', successDate: '2023', version: 1 }, '2024')
-  assert.equal(new URL(requests[3].path, 'http://localhost').searchParams.get('successDate'), '2024')
-  assert.equal(requests[3].body.successDate, '2023')
+test('progress requests use independent fields and preserve issue links', async () => {
+ let sent,path
+ globalThis.fetch=async (url,init)=>{path=url;sent=JSON.parse(init.body);return new Response(JSON.stringify({data:{}}))}
+ await api.saveProgressRecord('p-hidden',{id:12,version:2,nodeId:1,issueId:3,recordedAt:'2026-10-08T12:00:00+08:00',currentSituation:'进展',actionsTaken:'行动',actionResult:'已处理'},{issueVersion:4})
+ assert.equal(path,'/api/project/activity?projectId=p-hidden')
+ assert.equal(sent.record.actionTaken,'行动')
+ assert.equal(sent.record.issueId,3)
+ assert.equal(sent.issueVersion,4)
+ assert.equal('riskLevel' in sent.record,false)
+})
+test('detail, update and export use only stable project identity', async () => {
+ const requests=[]
+ globalThis.fetch=async(path,init={})=>{requests.push({path,body:init.body?JSON.parse(init.body):null});if(path==='/api/projects/export')return new Response('workbook');return new Response(JSON.stringify({data:{project:{projectId:'p-id',projectName:'项目'}}}))}
+ const detail=await api.projectDetail('p-id','2026-10-13')
+ assert.equal(detail.project.id,'p-id')
+ await api.exportProjects(['p-id'],'2026-10-13',{history:true})
+ assert.deepEqual(requests[1].body,{projectIds:['p-id'],asOfDate:'2026-10-13',history:true})
+ await api.updateProject({id:'p-id',projectName:'改名',version:1})
+ assert.equal(requests[2].path,'/api/project?projectId=p-id')
+ assert.equal(requests[2].body.projectName,'改名')
+ assert.equal(new URL(requests[0].path,'http://localhost').searchParams.has('successDate'),false)
 })

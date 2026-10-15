@@ -2,91 +2,127 @@ package app
 
 import (
 	"bytes"
-	"net/http"
+	"github.com/xuri/excelize/v2"
 	"strings"
 	"testing"
-
-	"github.com/xuri/excelize/v2"
+	"time"
 )
 
-func TestProjectExportWorkbook(t *testing.T) {
-	d := ProjectDetail{Project: Project{SuccessDate: "2026-01-01", ProjectName: "=公式项目", ProjectNo: "00001", TotalFunding: "123.45"}, AsOfDate: "2026-09-22",
-		Milestones:   []Milestone{{ID: 1, Name: "启动"}, {ID: 2, Name: "验收"}},
-		Requirements: []Requirement{{MilestoneID: exportID(2), MetricCode: "funding", FundingSource: "national", TargetValue: 10000}},
-		Statuses:     []StatusRecord{{ID: 1, RecordedAt: "2026-01-01T09:00:00+08:00", CurrentSituation: "首条\n完整换行", ActionTaken: "已采取动作"}, {ID: 2, RecordedAt: "2026-02-01T09:00:00+08:00", CurrentSituation: "末条", NextPlan: "完整计划"}}}
-	data, err := buildProjectWorkbook([]ProjectDetail{d})
-	if err != nil {
-		t.Fatal(err)
+func moduleSave(t *testing.T, s *Server, token string, p Project, v ModuleRecord) ModuleRecord {
+	t.Helper()
+	stored, e := projectByID(s.db, p.ID)
+	if e != nil {
+		t.Fatal(e)
 	}
-	f, err := excelize.OpenReader(bytes.NewReader(data))
-	if err != nil {
-		t.Fatal(err)
+	resource := map[string]string{"topic": "topics", "funding": "funding", "outcome": "outcomes"}[v.Kind]
+	w := call(t, s, "POST", "/api/project/"+resource+"?projectId="+p.ID, token, map[string]any{"version": stored.Version, "record": v})
+	if w.Code != 200 {
+		t.Fatalf("module save %d: %s", w.Code, w.Body.String())
 	}
-	defer f.Close()
-	if len(f.GetSheetList()) != 5 {
-		t.Fatal("expected ledger, funding details, topics, funding progress and outcomes")
+	var out ModuleRecord
+	envelope(t, w, &out)
+	return out
+}
+func exportFile(t *testing.T, s *Server, token string, p Project, history, template bool) *excelize.File {
+	t.Helper()
+	w := call(t, s, "POST", "/api/projects/export", token, map[string]any{"projectIds": []string{p.ID, p.ID}, "asOfDate": time.Now().Format("2006-01-02"), "history": history, "template": template})
+	if w.Code != 200 {
+		t.Fatalf("export %d: %s", w.Code, w.Body.String())
 	}
-	rows, err := f.GetRows("项目台账")
-	if err != nil {
-		t.Fatal(err)
+	f, e := excelize.OpenReader(bytes.NewReader(w.Body.Bytes()))
+	if e != nil {
+		t.Fatal(e)
 	}
-	if len(rows) != 2 {
-		t.Fatalf("expected one project row, got %d", len(rows))
-	}
-	cells := map[string]string{}
-	for i, h := range rows[0] {
-		cells[h] = rows[1][i]
-	}
-	if cells["项目编号"] != "00001" || cells["项目总经费（万元）"] != "123.45" {
-		t.Fatal(cells)
-	}
-	for _, word := range []string{"首条\n完整换行", "末条", "已采取动作", "完整计划"} {
-		if !strings.Contains(cells["全部项目动态"], word) {
-			t.Fatalf("missing %s", word)
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+func TestCurrentExportOmitsInternalFieldsAndIncludesCurrentModules(t *testing.T) {
+	s, token, p, plan := standardFixture(t)
+	topic := moduleSave(t, s, token, p, ModuleRecord{Kind: "topic", Name: "课题旧名", Number: "0001"})
+	topic.Name = "课题新名"
+	topic = moduleSave(t, s, token, p, topic)
+	moduleSave(t, s, token, p, ModuleRecord{Kind: "funding", TopicID: topic.ID, Date: "2026-01-01", NationalBudget: "10.123456", NationalActual: "0"})
+	moduleSave(t, s, token, p, ModuleRecord{Kind: "funding", TopicID: topic.ID, Date: "2026-02-01", NationalBudget: "20", NationalActual: "7"})
+	moduleSave(t, s, token, p, ModuleRecord{Kind: "outcome", TopicID: topic.ID, Date: "2026-02-01", Category: "专利", Requirement: "形成2项专利", Progress: "已提交1项"})
+	activitySave(t, s, token, p, ProgressRecord{NodeID: &plan.Nodes[0].ID, RecordedAt: "2026-02-01T09:00:00+08:00", CurrentSituation: "准备报备资料"}, map[string]any{"newIssue": ProjectIssue{Description: "待补证明", Owner: "张三"}})
+	f := exportFile(t, s, token, p, false, false)
+	for _, sheet := range f.GetSheetList() {
+		rows, e := f.GetRows(sheet)
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, header := range rows[0] {
+			for _, bad := range []string{"项目ID", "记录ID", "记录版本", "项目版本", "操作人", "版本号", "健康状态", "已归档", "累计到账", "累计支出", "全部项目动态"} {
+				if strings.Contains(header, bad) {
+					t.Fatalf("unexpected default field %s in %s", header, sheet)
+				}
+			}
 		}
 	}
-	if !strings.Contains(cells["全部里程碑"], "启动") || !strings.Contains(cells["全部里程碑"], "验收") || !strings.Contains(cells["全部目标要求"], "验收（编号：2）") {
-		t.Fatal("missing related records")
+	for _, sheet := range []string{"基本信息", "时间信息", "本单位课题", "资金要求与使用", "成果要求与进展", "问题清单", "跟进记录", "项目节点", "计划动作"} {
+		if i, e := f.GetSheetIndex(sheet); e != nil || i < 0 {
+			t.Fatalf("missing %s", sheet)
+		}
 	}
-	formula, _ := f.GetCellFormula("项目台账", "A2")
-	if formula != "" {
-		t.Fatal("user text became formula")
+	topics, _ := f.GetRows("本单位课题")
+	if len(topics) != 2 || !strings.Contains(strings.Join(topics[1], "/"), "课题新名") {
+		t.Fatal(topics)
 	}
-	d.Statuses[0].CurrentSituation = strings.Repeat("长", 32768)
-	if _, err = buildProjectWorkbook([]ProjectDetail{d}); err == nil || !strings.Contains(err.Error(), "全部项目动态") {
-		t.Fatalf("expected overflow error, got %v", err)
+	funds, _ := f.GetRows("资金要求与使用")
+	if len(funds) != 2 || !strings.Contains(strings.Join(funds[1], "/"), "7") {
+		t.Fatal(funds)
+	}
+	nodes, _ := f.GetRows("项目节点")
+	if len(nodes) != len(plan.Nodes)+1 {
+		t.Fatal("workflow nodes missing")
+	}
+	actions, _ := f.GetRows("计划动作")
+	if len(actions) < 2 {
+		t.Fatal("actions missing")
+	}
+	tpl := exportFile(t, s, token, p, false, true)
+	rs, _ := tpl.GetRows("本单位课题")
+	if !strings.Contains(strings.Join(rs[0], "/"), "记录ID") || !strings.Contains(strings.Join(rs[1], "/"), topic.ID) {
+		t.Fatal("template lost stable identity")
 	}
 }
-func exportID(v int64) *int64 { return &v }
-func TestProjectExportAPI(t *testing.T) {
-	s := newTestServer(t)
-	token := loginToken(t, s, "admin", "admin123")
-	p := createProjectForTest(t, s, token, "导出测试")
-	req := map[string]any{"projects": []ProjectIdentity{{p.ProjectName, p.SuccessDate}, {p.ProjectName, p.SuccessDate}}, "asOfDate": "2026-09-22"}
-	if w := call(t, s, http.MethodPost, "/api/projects/export", "", req); w.Code != 401 {
-		t.Fatal(w.Code)
+func TestExportAsOfCurrentRevisionsAndHistory(t *testing.T) {
+	d := ProjectDetail{Project: Project{ID: "p", ProjectName: "=公式", ProjectNo: "00001"}, AsOfDate: "2026-01-02", ModuleRecords: []ModuleRecord{{ID: "t", Kind: "topic", Name: "课题", Version: 1}, {ID: "f", Kind: "funding", TopicID: "t", Date: "2026-01-01", NationalBudget: "10", NationalActual: "0", Version: 1}, {ID: "f", Kind: "funding", TopicID: "t", Date: "2026-01-03", NationalBudget: "20", Version: 2}}, Plan: ProjectPlan{Nodes: []PlanNode{}}, Activity: ProjectActivity{Records: []ProgressRecord{}, Issues: []ProjectIssue{}}}
+	b, e := buildProjectWorkbook([]ProjectDetail{d}, false, false)
+	if e != nil {
+		t.Fatal(e)
 	}
-	w := call(t, s, http.MethodPost, "/api/projects/export", token, req)
-	if w.Code != 200 {
-		t.Fatal(w.Body.String())
-	}
-	f, err := excelize.OpenReader(bytes.NewReader(w.Body.Bytes()))
-	if err != nil {
-		t.Fatal(err)
+	f, e := excelize.OpenReader(bytes.NewReader(b))
+	if e != nil {
+		t.Fatal(e)
 	}
 	defer f.Close()
-	rows, _ := f.GetRows("项目台账")
-	if len(rows) != 2 {
-		t.Fatal("duplicate selection exported twice")
+	rs, _ := f.GetRows("资金要求与使用")
+	if len(rs) != 2 || strings.Contains(strings.Join(rs[1], "/"), "2026-01-03") {
+		t.Fatal(rs)
 	}
-	for _, input := range []any{map[string]any{"projectNames": []string{}}, map[string]any{"projectNames": []string{p.ProjectName, "已删除"}}, map[string]any{"projectNames": []string{p.ProjectName}, "asOfDate": "bad"}} {
-		if w := call(t, s, http.MethodPost, "/api/projects/export", token, input); w.Code != 400 {
-			t.Fatalf("expected 400, got %d", w.Code)
+	formula, _ := f.GetCellFormula("基本信息", "A2")
+	if formula != "" {
+		t.Fatal("text converted into formula")
+	}
+	d.Activity.Records = []ProgressRecord{{RecordedAt: "2026-01-01T09:00:00+08:00", CurrentSituation: strings.Repeat("长", 10000)}, {RecordedAt: "2026-01-01T10:00:00+08:00", CurrentSituation: strings.Repeat("长", 10000)}, {RecordedAt: "2026-01-01T11:00:00+08:00", CurrentSituation: strings.Repeat("长", 10000)}, {RecordedAt: "2026-01-01T12:00:00+08:00", CurrentSituation: strings.Repeat("长", 10000)}}
+	if _, e = buildProjectWorkbook([]ProjectDetail{d}, false, false); e != nil {
+		t.Fatal("long history must export as rows", e)
+	}
+}
+func TestRemovedAPIsAndMandatoryProjectID(t *testing.T) {
+	s := newTestServer(t)
+	token := loginToken(t, s, "admin", "admin123")
+	for _, route := range []string{"/api/milestones", "/api/requirements", "/api/actuals", "/api/statuses", "/api/evaluations", "/api/metrics", "/api/todos", "/api/reports", "/api/project/funding", "/api/project/detail-record"} {
+		w := call(t, s, "GET", route, token, nil)
+		if w.Code != 404 {
+			t.Fatalf("retired API %s: %d", route, w.Code)
 		}
 	}
-	var names []ProjectIdentity
-	envelope(t, call(t, s, http.MethodGet, "/api/projects?namesOnly=true&keyword="+q("导出测试"), token, nil), &names)
-	if len(names) != 1 || names[0].ProjectName != p.ProjectName {
-		t.Fatal(names)
+	if w := call(t, s, "GET", "/api/project?projectName=missing", token, nil); w.Code != 400 {
+		t.Fatal("name identity still accepted")
+	}
+	if w := call(t, s, "POST", "/api/projects/export", "", map[string]any{"projectIds": []string{"missing"}}); w.Code != 401 {
+		t.Fatal("export requires authentication")
 	}
 }

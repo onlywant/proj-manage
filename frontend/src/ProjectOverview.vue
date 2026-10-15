@@ -4,7 +4,7 @@ import { api, ApiError } from './api'
 import ActivityPanel from './ActivityPanel.vue'
 import WorkflowFollowups from './WorkflowFollowups.vue'
 import { orderTimelineNodes, timelineConnectionStates } from './timeline'
-import type { PlanAction, PlanNode, PlanNodeStatus, PlanTemplate, ProjectActivity, ProjectDetail, ProjectPlan, WorkflowStartStage } from './types'
+import type { PlanAction, PlanNode, PlanNodeStatus, ProjectActivity, ProjectDetail, ProjectPlan, WorkflowStartStage } from './types'
 
 const props = defineProps<{ detail: ProjectDetail; today: string; initialNodeId?: number | null }>()
 const emit = defineEmits<{ changed: []; dirty: [value: boolean]; busy: [value: boolean] }>()
@@ -42,52 +42,75 @@ watch(() => props.initialNodeId, id => { if (id) selectNode(id) })
 watch(mapElement, el => { observer?.disconnect(); if (el) { observer = new ResizeObserver(entries => { mapWidth.value = entries[0]!.contentRect.width }); observer.observe(el) } })
 onBeforeUnmount(() => observer?.disconnect())
 const plan = ref<ProjectPlan>({ id: 0, projectId: props.detail.project.id || '', nodes: [] })
-const templates = ref<PlanTemplate[]>([])
 const busy = ref(false), error = ref(''), notice = ref('')
 const initializationEditor = ref(false)
-const initialization = reactive({ stage: '' as WorkflowStartStage | '', executionChoice: '待确认', actualDate: '', result: '', evidence: '', confirmReset: false })
-const initializationNodes = computed(() => {
+const initialization = reactive({ stage: '' as WorkflowStartStage | '', executionChoice: '待确认', lastCompletedCode: '', evaluationCompleted: false, applicationFailed: false, terminated: false, actualDate: '', result: '', evidence: '', confirmReset: true })
+const applicationHistory = [{ code: 'reporting', name: '申报报备' }, { code: 'duplication_check', name: '查重' }, { code: 'decision', name: '申报决策' }, { code: 'submission', name: '正式提交' }]
+const executionHistory = [{ code: 'confidentiality', name: '签署保密协议书' }, { code: 'establishment', name: '建项' }, { code: 'midterm', name: '中期' }]
+const initializationMilestone = computed(() => {
+  if (initialization.terminated) return { code: 'termination', name: '项目终止' }
   switch (initialization.stage) {
-    case 'accepted': return ['验收（已完成）', '评价']
-    case 'acceptance': return ['验收']
-    case 'execution': return ['签署保密协议书', '建项', '中期', '结题', '验收']
-    case 'application_success': return initialization.executionChoice === '需要执行' ? ['签署保密协议书', '建项', '中期', '结题', '验收'] : ['申报成功（已完成）']
-    case 'application': return ['申报报备', '申报决策', '正式提交', '申报结果']
-    default: return []
+    case 'accepted': return initialization.evaluationCompleted ? { code: 'evaluation', name: '评价' } : { code: 'acceptance', name: '验收' }
+    case 'closed': return { code: 'closing', name: '结题' }
+    case 'application_success': return executionHistory.find(n => n.code === initialization.lastCompletedCode) || { code: 'application_result', name: '申报成功' }
+    case 'application': return initialization.applicationFailed ? { code: 'application_result', name: '申报失败' } : applicationHistory.find(n => n.code === initialization.lastCompletedCode)
+    default: return undefined
   }
 })
-watch(() => initialization.stage, stage => {
-  initialization.actualDate = stage === 'accepted' ? project.value.acceptanceDate || '' : stage === 'application_success' ? project.value.successDate || '' : ''
+const initializationNodes = computed(() => {
+  if (initialization.terminated) return ['项目终止（已确认）']
+  const completed = initializationMilestone.value
+  let pending: string[] = []
+  switch (initialization.stage) {
+    case 'accepted': pending = initialization.evaluationCompleted ? [] : ['评价']; break
+    case 'closed': pending = ['验收']; break
+    case 'application_success':
+      if (initialization.executionChoice === '需要执行') {
+        const index = executionHistory.findIndex(n => n.code === completed?.code)
+        pending = [...executionHistory.slice(index + 1).map(n => n.name), '结题', '验收']
+      }
+      break
+    case 'application':
+      if (!initialization.applicationFailed) {
+        const index = applicationHistory.findIndex(n => n.code === completed?.code)
+        pending = [...applicationHistory.slice(index + 1).map(n => n.name), '申报结果']
+      }
+      break
+  }
+  return [...(completed ? [completed.name + '（已完成）'] : []), ...pending]
+})
+watch(() => initialization.stage, () => {
+  initialization.lastCompletedCode = ''; initialization.executionChoice = '待确认'
+  initialization.evaluationCompleted = false; initialization.applicationFailed = false; initialization.terminated = false
+})
+watch(() => initialization.executionChoice, () => { initialization.lastCompletedCode = '' })
+watch(() => initializationMilestone.value?.code, code => {
+  const dates: Record<string, string> = { acceptance: project.value.acceptanceDate || '', closing: project.value.actualEndDate || '', application_result: initialization.applicationFailed ? '' : project.value.successDate || '', reporting: project.value.reportingDate || '', decision: project.value.decisionDate || '', submission: project.value.applicationDate || '', confidentiality: project.value.confidentialityDate || '', establishment: project.value.establishmentDate || '', midterm: project.value.actualMidtermDate || '' }
+  initialization.actualDate = code ? dates[code] || '' : ''
   initialization.result = ''; initialization.evidence = ''
 })
-const planEditor = ref(false), templateEditor = ref(false), nodeEditor = ref<PlanNode | null>(null), actionEditor = ref<PlanNode | null>(null)
+const planEditor = ref(false), nodeEditor = ref<PlanNode | null>(null), actionEditor = ref<PlanNode | null>(null)
 const draft = reactive({ phase: '', name: '', plannedEndDate: '', description: '', afterNodeId: 0, eventReason: '' })
 const resultDraft = reactive({ status: '已完成' as PlanNodeStatus, actualEndDate: '', completionResult: '', completionEvidence: '', blockedReason: '', cancelledReason: '', applicationResult: '', executionChoice: '待确认' })
 const actionDraft = reactive({ name: '', plannedEndDate: '', actualEndDate: '', status: '未完成', result: '', nextPlan: '', reference: '' })
 const editingAction = ref<PlanAction | null>(null)
-const templateDraft = reactive({ name: '', projectType: props.detail.project.projectType || '', description: '' })
-const templateMode = ref<'apply' | 'saveAs'>('saveAs')
-const selectedTemplateId = ref<number | null>(null)
-const selectedTemplate = computed(() => availableTemplates.value.find(t => t.id === selectedTemplateId.value))
-const templateNodes = ref<Array<{ phase: string; name: string; description: string }>>([])
 const editorBaseline = ref(''), activityDirty = ref(false), activityBusy = ref(false), followupDirty = ref(false), followupBusy = ref(false)
-const editorOpen = computed(() => initializationEditor.value || planEditor.value || !!actionEditor.value || templateEditor.value)
-const editorState = computed(() => JSON.stringify(initializationEditor.value ? initialization : planEditor.value ? { draft, resultDraft } : actionEditor.value ? { actionDraft } : { templateDraft, nodes: templateNodes.value }))
+const editorOpen = computed(() => initializationEditor.value || planEditor.value || !!actionEditor.value)
+const editorState = computed(() => JSON.stringify(initializationEditor.value ? initialization : planEditor.value ? { draft, resultDraft } : actionEditor.value ? { actionDraft } : {}))
 const editorDirty = computed(() => editorOpen.value && editorState.value !== editorBaseline.value)
 watch(() => editorDirty.value || activityDirty.value || followupDirty.value, value => emit('dirty', value))
 watch(() => busy.value || activityBusy.value || followupBusy.value, value => emit('busy', value))
 function captureBaseline() { editorBaseline.value = editorState.value }
-function closeManagement(kind: 'node' | 'action' | 'template' | 'initialization') {
+function closeManagement(kind: 'node' | 'action' | 'initialization') {
   if (busy.value || (editorDirty.value && !window.confirm('有未保存的修改，确定放弃吗？'))) return
   if (kind === 'node') planEditor.value = false
   if (kind === 'action') actionEditor.value = null
-  if (kind === 'template') templateEditor.value = false
   if (kind === 'initialization') initializationEditor.value = false
   error.value = ''
 }
 function managementKeyboard(event: KeyboardEvent) {
   if (!editorOpen.value) return
-  if (event.key === 'Escape') { event.preventDefault(); closeManagement(initializationEditor.value ? 'initialization' : planEditor.value ? 'node' : actionEditor.value ? 'action' : 'template'); return }
+  if (event.key === 'Escape') { event.preventDefault(); closeManagement(initializationEditor.value ? 'initialization' : planEditor.value ? 'node' : 'action'); return }
   if (event.key !== 'Tab') return
   const dialog = document.querySelector<HTMLElement>('.overview-dialog')
   const controls = Array.from(dialog?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled)') || [])
@@ -104,13 +127,18 @@ onMounted(() => document.addEventListener('keydown', managementKeyboard))
 onBeforeUnmount(() => { document.removeEventListener('keydown', managementKeyboard); if (editorOpen.value) document.body.style.overflow = oldOverflow; emit('dirty', false); emit('busy', false) })
 const project = computed(() => props.detail.project)
 const safeNodes = computed(() => plan.value.initializationRequired ? [] : (Array.isArray(plan.value?.nodes) ? plan.value.nodes : []).filter((node): node is PlanNode => !!node && typeof node === 'object'))
-const availableTemplates = computed(() => (Array.isArray(templates.value) ? templates.value : []).filter((template): template is PlanTemplate => !!template && typeof template === 'object'))
 const mainNodes = computed(() => safeNodes.value.filter(n => !n.followupId).sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id))
 const orderedNodes = computed(() => orderTimelineNodes(safeNodes.value))
-const eventIntervals = computed(() => mainNodes.value.slice(0, -1).map((after, i) => ({ after, before: mainNodes.value[i + 1]! })).filter(pair => pair.before.status === '未开始'))
+const eventIntervals = computed(() => mainNodes.value.slice(0, -1).map((after, i) => ({ after, before: mainNodes.value[i + 1]! })))
 const selectedInterval = computed(() => eventIntervals.value.find(pair => pair.after.id === draft.afterNodeId))
 const workflowEnded = computed(() => !!plan.value.workflow && ['已完成', '已终止', '申报失败，已终止'].includes(plan.value.workflow.status))
-const currentNode = computed(() => mainNodes.value.find(n => n.status === '进行中') || mainNodes.value.find(n => n.status === '已阻塞') || mainNodes.value.find(n => n.status === '未开始'))
+const currentNode = computed(() => {
+  const active = mainNodes.value.find(n => n.status === '进行中') || mainNodes.value.find(n => n.status === '已阻塞')
+  if (active) return active
+  const pendingIndex = mainNodes.value.findIndex(n => n.status === '未开始')
+  if (pendingIndex < 0) return mainNodes.value[mainNodes.value.length - 1]
+  return pendingIndex > 0 ? mainNodes.value[pendingIndex - 1] : mainNodes.value[pendingIndex]
+})
 watch(() => selectedNode.value?.id, () => { detailView.value = 'actions' })
 const completedCount = computed(() => mainNodes.value.filter(n => ['已完成', '已取消', '已跳过'].includes(n.status)).length)
 const statusClass = (status: string) => ({ '已完成': 'done', '进行中': 'active', '已阻塞': 'blocked', '已取消': 'cancelled', '已跳过': 'cancelled' }[status] || 'pending')
@@ -121,34 +149,18 @@ async function load() {
   try {
     const loadedPlan = await api.projectPlan(project.value.id)
     plan.value = loadedPlan && typeof loadedPlan === 'object' ? { ...loadedPlan, nodes: Array.isArray(loadedPlan.nodes) ? loadedPlan.nodes.filter(Boolean) : [] } : { id: 0, projectId: project.value.id, nodes: [] }
-    const loadedTemplates = plan.value.initializationRequired || plan.value.workflow || !plan.value.id ? [] : await api.planTemplates(project.value.projectType || '')
-    templates.value = (Array.isArray(loadedTemplates) ? loadedTemplates : []).filter((template): template is PlanTemplate => !!template && typeof template === 'object').map(template => ({ ...template, nodes: Array.isArray(template.nodes) ? template.nodes.filter(Boolean) : [] }))
-    if (!selectedTemplateId.value) selectedTemplateId.value = plan.value.templateId || null
     if (plan.value.initializationRequired) openInitialization()
   } catch (e) { error.value = e instanceof ApiError ? e.message : '推进计划加载失败' }
 }
 function flash(message: string) { notice.value = message; window.setTimeout(() => { if (notice.value === message) notice.value = '' }, 2600) }
 function openNode(node?: PlanNode) { nodeEditor.value = node || null; Object.assign(draft, node ? { phase: node.phase, name: node.name, plannedEndDate: node.plannedEndDate, description: '', eventReason: node.eventReason || '', afterNodeId: 0 } : { phase: '', name: '', plannedEndDate: '', description: '', eventReason: '', afterNodeId: eventIntervals.value[0]?.after.id || 0 }); resultDraft.status = node?.status || '未开始'; resultDraft.actualEndDate = node?.actualEndDate || ''; resultDraft.completionResult = node?.completionResult || ''; resultDraft.completionEvidence = node?.completionEvidence || ''; resultDraft.blockedReason = node?.blockedReason || ''; resultDraft.cancelledReason = node?.cancelledReason || ''; resultDraft.applicationResult = node?.applicationResult || ''; resultDraft.executionChoice = node?.executionChoice || '待确认'; planEditor.value = true; error.value = ''; captureBaseline() }
 function openAction(node: PlanNode, action?: PlanAction) { actionEditor.value = node; editingAction.value = action || null; Object.assign(actionDraft, action || { name: '', plannedEndDate: '', actualEndDate: '', status: '未完成', result: '', nextPlan: '', reference: '' }); error.value = ''; captureBaseline() }
-function openTemplate(mode: 'apply' | 'saveAs' = 'saveAs', template?: PlanTemplate) {
-  templateMode.value = mode
-  if (mode === 'apply') selectedTemplateId.value = template?.id || plan.value.templateId || availableTemplates.value[0]?.id || null
-  const source = selectedTemplate.value
-  templateEditor.value = true
-  templateDraft.name = source ? source.name + '（副本）' : ''
-  templateDraft.projectType = project.value.projectType || ''
-  templateDraft.description = source?.description || ''
-  templateNodes.value = orderedNodes.value.map(n => ({ phase: n.phase, name: n.name, description: source?.nodes.find(v => v.name === n.name)?.description || '' }))
-  error.value = ''; captureBaseline()
-}
-function addTemplateNode() { templateNodes.value.push({ phase: '', name: '', description: '' }) }
-function removeTemplateNode(index: number) { templateNodes.value.splice(index, 1) }
 async function saveNode() {
   if (!draft.name.trim()) { error.value = '请填写节点名称'; return }
   busy.value = true; error.value = ''
   try {
     if (!plan.value.id) {
-      await api.createProjectPlan({ projectId: project.value.id! })
+      throw new Error('请先确认项目流程起点')
     } else if (nodeEditor.value) {
       await api.updatePlanNode(nodeEditor.value.id, { ...nodeEditor.value, phase: draft.phase, name: draft.name, plannedEndDate: draft.plannedEndDate, ...resultDraft, actualEndDate: resultDraft.status === '已完成' ? resultDraft.actualEndDate : '' })
     } else {
@@ -157,6 +169,15 @@ async function saveNode() {
     }
     planEditor.value = false; await load(); flash('节点计划已保存'); emit('changed')
   } catch (e) { error.value = e instanceof ApiError ? e.message : '节点保存失败' } finally { busy.value = false }
+}
+async function cancelNode(node: PlanNode) {
+  if (busy.value || node.status === '已完成' || node.status === '已取消' || node.status === '已跳过' || (node.standardCode && !node.followupId)) return
+  const reason = window.prompt('请填写撤销作废原因')?.trim()
+  if (!reason) return
+  busy.value = true; error.value = ''
+  try { await api.cancelPlanNode(node.id, { version: node.version || 0, reason }); await load(); flash('节点已撤销作废'); emit('changed') }
+  catch (e) { error.value = e instanceof ApiError ? e.message : '节点撤销失败' }
+  finally { busy.value = false }
 }
 async function saveAction() {
   if (!actionEditor.value || !actionDraft.name.trim() || (!editingAction.value?.standard && !actionDraft.plannedEndDate)) { error.value = '特殊计划须填写名称和计划完成日期'; return }
@@ -179,7 +200,7 @@ async function completeNode(node: PlanNode) {
 }
 function openInitialization() { initializationEditor.value = true; error.value = ''; captureBaseline() }
 async function initializePlan() {
-  if (!initialization.stage || !initialization.confirmReset) { error.value = '请选择当前进度，并确认清除旧流程记录'; return }
+  if (!initialization.stage) { error.value = '请选择当前进度'; return }
   busy.value = true; error.value = ''
   try {
     plan.value = await api.initializeProjectWorkflow({ ...initialization, stage: initialization.stage, projectId: project.value.id!, version: project.value.version || 0 })
@@ -188,21 +209,6 @@ async function initializePlan() {
   } catch (e) { error.value = e instanceof ApiError ? e.message : '初始化失败，请重试' } finally { busy.value = false }
 }
 async function followupChanged() { await load(); emit('changed') }
-async function saveTemplate() {
-  if (templateMode.value === 'apply') {
-    if (!selectedTemplate.value) { error.value = '请选择要应用的模板'; return }
-    await applyTemplate(selectedTemplate.value); return
-  }
-  if (!templateDraft.name.trim() || !templateDraft.projectType.trim() || !templateNodes.value.length || templateNodes.value.some(n => !n.name.trim())) { error.value = '模板名称、项目类型和节点名称不能为空'; return }
-  busy.value = true; error.value = ''
-  try {
-    const savedTemplates = await api.savePlanTemplate({ ...templateDraft, nodes: templateNodes.value })
-    templates.value = (Array.isArray(savedTemplates) ? savedTemplates : []).filter((template): template is PlanTemplate => !!template && typeof template === 'object').map(template => ({ ...template, nodes: Array.isArray(template.nodes) ? template.nodes.filter(Boolean) : [] }))
-    selectedTemplateId.value = templates.value.find(t => t.name === templateDraft.name.trim() && t.projectType === templateDraft.projectType)?.id || null
-    templateEditor.value = false; flash('已另存为新模板')
-  } catch (e) { error.value = e instanceof ApiError ? e.message : '模板保存失败' } finally { busy.value = false }
-}
-async function applyTemplate(template: PlanTemplate) { busy.value = true; error.value = ''; try { plan.value = await api.applyPlanTemplate(project.value.id!, template.id); selectedId.value = null; selectedTemplateId.value = template.id; templateEditor.value = false; flash('模板已应用'); emit('changed') } catch (e) { error.value = e instanceof ApiError ? e.message : '模板应用失败' } finally { busy.value = false } }
 onMounted(load)
 </script>
 
@@ -210,20 +216,20 @@ onMounted(load)
   <section class="overview-panel">
     <div class="overview-heading">
       <div><h2>项目推进</h2></div>
-      <div v-if="plan.id && !plan.workflow && !plan.initializationRequired" class="overview-actions"><button class="secondary" :disabled="busy" @click="openTemplate('apply')">应用模板</button><button class="secondary" :disabled="busy || !safeNodes.length" @click="openTemplate('saveAs')">另存为</button><button class="primary" @click="openNode()">{{ safeNodes.length ? '新增节点' : '建立推进计划' }}</button></div><div v-else class="overview-actions"><button v-if="plan.initializationRequired || !plan.id" class="primary" :disabled="busy" @click="openInitialization">初始化项目节点</button><button v-else class="secondary" :disabled="busy || workflowEnded || !eventIntervals.length" @click="openNode()">插入事件节点</button><button v-if="!plan.initializationRequired && plan.workflow?.executionChoice === '需要执行'" class="secondary" :disabled="busy || followupBusy || workflowEnded || !!plan.workflow.followupStop || plan.workflow.status === '已验收，待评价'" @click="followupPanel?.openSettings()">修改跟进周期</button></div>
+      <div v-if="plan.id && !plan.workflow && !plan.initializationRequired" class="overview-actions"><button class="primary" @click="openNode()">{{ safeNodes.length ? '新增节点' : '建立推进计划' }}</button></div><div v-else class="overview-actions"><button v-if="plan.initializationRequired || !plan.id" class="primary" :disabled="busy" @click="openInitialization">初始化项目节点</button><button v-else class="secondary" :disabled="busy || workflowEnded || !eventIntervals.length" @click="openNode()">插入事件节点</button><button v-if="!plan.initializationRequired && plan.workflow?.executionChoice === '需要执行'" class="secondary" :disabled="busy || followupBusy || workflowEnded || !!plan.workflow.followupStop || ['已结题，待验收', '已验收，待评价'].includes(plan.workflow.status)" @click="followupPanel?.openSettings()">修改跟进周期</button></div>
     </div>
     <p v-if="error" class="overview-error" role="alert">{{ error }}</p><p v-if="notice" class="overview-notice" role="status">{{ notice }}</p>
     <div v-if="!safeNodes.length" class="empty-plan"><div class="empty-mark">01</div><div><strong>尚未建立推进流程</strong><p>请确认项目当前进度，系统从对应起点生成节点及标准计划。</p></div></div>
     <template v-else>
-      <div v-if="plan.workflow" class="workflow-summary"><div><strong>{{ plan.workflow.status }}</strong><p>{{ plan.workflow.executionChoice === '无需执行' ? '用户确认无需后续执行，项目直接完成，无需评价。' : `从${mainNodes[0]?.name || '当前阶段'}开始管理，节点按顺序推进。` }}</p></div><button v-if="plan.workflow.executionChoice === '待确认'" class="primary" :disabled="busy" @click="openNode(orderedNodes.find(n => n.standardCode === 'application_result'))">判断是否需要执行</button></div>
+      <div v-if="plan.workflow" class="workflow-summary"><div><strong>流程进度：{{ plan.workflow.status }}</strong><p>{{ plan.workflow.executionChoice === '无需执行' ? '用户确认无需后续执行，项目直接完成，无需评价。' : workflowEnded ? '流程已结束，保留已确认的历史结果。' : `从${mainNodes[0]?.name || '当前阶段'}开始管理，节点按顺序推进。` }}</p></div><button v-if="plan.workflow.executionChoice === '待确认' && !workflowEnded" class="primary" :disabled="busy" @click="openNode(orderedNodes.find(n => n.standardCode === 'application_result'))">判断是否需要执行</button></div>
     <WorkflowFollowups ref="followupPanel" v-if="!plan.initializationRequired && plan.workflow?.executionChoice === '需要执行'" :project-id="project.id!" :workflow="plan.workflow" :today="today" @changed="followupChanged" @dirty="followupDirty = $event" @busy="followupBusy = $event" />
       <div class="journey-map"><div class="map-heading"><span>推进路线 <small>点击节点查看详情</small></span><div class="map-legend"><span class="map-node-count">主流程已结束 {{ completedCount }} / {{ mainNodes.length }}</span><span><i class="done" /> 已完成</span><span><i class="active" /> 当前</span><span><i class="pending" /> 待推进</span></div></div><div ref="mapElement" class="map-canvas" :class="{ vertical: columns === 1 }" :style="{ height: mapHeight + 'px', gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gridAutoRows: rowHeight + 'px' }">
         <svg class="journey-path" :viewBox="`0 0 ${mapWidth} ${mapHeight}`" preserveAspectRatio="none" aria-hidden="true"><g v-for="(line,index) in connections" :key="index"><path :d="line.path" class="road-base" /><path :d="line.path" :class="line.done ? 'road-complete' : 'road-pending'" /><path d="M -4 -4 L 0 0 L -4 4" :transform="`translate(${line.arrowX} ${line.arrowY}) rotate(${line.rotation})`" class="road-arrow" :class="{ complete: line.done }" /></g></svg>
-        <button v-for="(node,index) in orderedNodes" :key="node.id" class="map-node" :class="[statusClass(node.status), { selected: selectedNode?.id === node.id, current: currentNode?.id === node.id }]" :style="{ gridRow: position(index).row + 1, gridColumn: position(index).column + 1 }" :aria-pressed="selectedNode?.id === node.id" :aria-label="`${index+1}，${node.name}，${node.status}`" @click="selectNode(node.id)"><span class="node-marker"><svg v-if="node.status === '已完成'" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m5 12 4 4L19 6" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" /></svg><svg v-else-if="currentNode?.id === node.id" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 21V3m0 1c5-4 7 4 13 0v10c-6 4-8-4-13 0" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg><span v-else>{{ ['已取消', '已跳过'].includes(node.status) ? '−' : String(index+1).padStart(2,'0') }}</span><span v-if="currentNode?.id === node.id" class="current-label">当前</span></span><span class="node-label"><small>{{ String(index+1).padStart(2,'0') }} · {{ node.phase || '项目推进' }}</small><strong>{{ node.name }}</strong><span class="node-date">{{ node.status === '已完成' ? '完成 ' + dateLabel(node.actualEndDate) : ['已取消', '已跳过'].includes(node.status) ? node.status : '计划 ' + dateLabel(node.plannedEndDate) }}</span><span v-if="issueCount(node.id)" class="node-issue-badge">{{ issueCount(node.id) }} 个未解决问题</span><span v-else class="node-state-label">{{ node.followupId ? '周期跟进 · ' : '' }}{{ node.status }}</span></span></button>
+        <button v-for="(node,index) in orderedNodes" :key="node.id" class="map-node" :class="[statusClass(node.status), { selected: selectedNode?.id === node.id, current: currentNode?.id === node.id }]" :style="{ gridRow: position(index).row + 1, gridColumn: position(index).column + 1 }" :aria-pressed="selectedNode?.id === node.id" :aria-label="`${index+1}，${node.name}，${node.status}`" @click="selectNode(node.id)"><span class="node-marker"><svg v-if="currentNode?.id === node.id" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 21V3m0 1c5-4 7 4 13 0v10c-6 4-8-4-13 0" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg><svg v-else-if="node.status === '已完成'" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m5 12 4 4L19 6" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" /></svg><span v-else>{{ ['已取消', '已跳过'].includes(node.status) ? '−' : String(index+1).padStart(2,'0') }}</span><span v-if="currentNode?.id === node.id" class="current-label">当前</span></span><span class="node-label"><small>{{ String(index+1).padStart(2,'0') }} · {{ node.phase || '项目推进' }}</small><strong>{{ node.name }}</strong><span class="node-date">{{ node.status === '已完成' ? '完成 ' + dateLabel(node.actualEndDate) : ['已取消', '已跳过'].includes(node.status) ? node.status : '计划 ' + dateLabel(node.plannedEndDate) }}</span><span v-if="issueCount(node.id)" class="node-issue-badge">{{ issueCount(node.id) }} 个未解决问题</span><span v-else class="node-state-label">{{ node.followupId ? '周期跟进 · ' : '' }}{{ node.status }}</span></span></button>
       </div></div>
       <article v-if="selectedNode" class="selected-detail">
         <div class="node-summary">
-          <header class="selected-heading"><div><p class="selected-node-label">节点 {{ String(orderedNodes.findIndex(n => n.id === selectedNode!.id) + 1).padStart(2,'0') }}<span v-if="selectedNode.phase"> · {{ selectedNode.phase }}</span></p><div class="selected-title-row"><h3>{{ selectedNode.name }}</h3><span class="status-pill" :class="statusClass(selectedNode.status)">{{ selectedNode.status }}</span></div></div><div class="detail-controls"><button class="node-control" :disabled="busy || activityBusy || followupBusy || selectedNode.status === '已取消'" @click="maintainNode(selectedNode)">维护节点</button><button v-if="selectedNode.status === '进行中' || selectedNode.status === '已阻塞' || (selectedNode.followupId && selectedNode.status === '未开始')" class="node-control" :disabled="busy || activityBusy || followupBusy" @click="completeNode(selectedNode)">完成节点</button><button class="node-control" :disabled="busy || activityBusy || followupBusy" @click="activityPanel?.openProgress()">记录进展</button></div></header>
+      <header class="selected-heading"><div><p class="selected-node-label">节点 {{ String(orderedNodes.findIndex(n => n.id === selectedNode!.id) + 1).padStart(2,'0') }}<span v-if="selectedNode.phase"> · {{ selectedNode.phase }}</span></p><div class="selected-title-row"><h3>{{ selectedNode.name }}</h3><span class="status-pill" :class="statusClass(selectedNode.status)">{{ selectedNode.status }}</span></div></div><div class="detail-controls"><button class="node-control" :disabled="busy || activityBusy || followupBusy || selectedNode.status === '已取消'" @click="maintainNode(selectedNode)">维护节点</button><button v-if="selectedNode.status === '未开始' || selectedNode.status === '进行中' || selectedNode.status === '已阻塞'" class="node-control" :disabled="busy || activityBusy || followupBusy" @click="completeNode(selectedNode)">完成节点</button><button v-if="(!selectedNode.standardCode || selectedNode.followupId) && !['已完成','已取消','已跳过'].includes(selectedNode.status)" class="node-control" :disabled="busy || activityBusy || followupBusy" @click="cancelNode(selectedNode)">撤销作废</button><button class="node-control" :disabled="busy || activityBusy || followupBusy" @click="activityPanel?.openProgress()">记录进展</button></div></header>
           <div class="detail-dates"><div><span>实际开始</span><strong>{{ dateLabel(selectedNode.actualStartDate) }}</strong></div><div><span>计划完成</span><strong>{{ dateLabel(selectedNode.plannedEndDate) }}</strong></div><div><span>实际完成</span><strong>{{ dateLabel(selectedNode.actualEndDate) }}</strong></div></div>
         <p v-if="selectedNode.eventReason" class="node-result"><b>事件原因</b>{{ selectedNode.eventReason }}</p><p v-if="selectedNode.completionResult" class="node-result"><b>节点结果</b>{{ selectedNode.completionResult }}</p><p v-if="selectedNode.completionEvidence" class="node-result"><b>完成依据</b>{{ selectedNode.completionEvidence }}</p><p v-if="selectedNode.status === '已阻塞' && selectedNode.blockedReason" class="node-result blocked-text"><b>阻塞原因</b>{{ selectedNode.blockedReason }}</p><p v-if="['已取消', '已跳过'].includes(selectedNode.status) && selectedNode.cancelledReason" class="node-result"><b>{{ selectedNode.status === '已跳过' ? '跳过原因' : '取消原因' }}</b>{{ selectedNode.cancelledReason }}</p>
         </div>
@@ -233,26 +239,34 @@ onMounted(load)
       </article>
     </template>
     <ActivityPanel v-if="!safeNodes.length" :detail="detail" :today="today" @loaded="activity = $event" @changed="emit('changed')" @dirty="activityDirty = $event" @busy="activityBusy = $event" />
-    <div v-if="safeNodes.length && !plan.workflow && !plan.initializationRequired" class="template-footer"><span>已应用模板：{{ plan.templateName || '未应用' }}</span><span>另存为只保存流程结构</span></div>
+
   </section>
   <div v-if="initializationEditor" class="overview-modal" @mousedown.self="closeManagement('initialization')">
     <form class="overview-dialog" role="dialog" aria-modal="true" aria-labelledby="initialization-title" @submit.prevent="initializePlan">
       <header><h3 id="initialization-title">初始化项目节点</h3><button type="button" class="icon-close" :disabled="busy" aria-label="关闭初始化" @click="closeManagement('initialization')">×</button></header>
       <div class="dialog-body">
-        <p class="section-hint">请从最近的进度确认项目起点。确认后自动生成对应节点及标准计划。</p>
+        <p class="section-hint">请确认最近一个已完成节点及剩余工作。已有日期仅供核对，是否执行由你确认。</p>
         <p v-if="error" class="overview-error" role="alert">{{ error }}</p>
-        <label>项目当前进度<select v-model="initialization.stage" required :disabled="busy"><option value="" disabled>请选择当前进度</option><option value="accepted">已验收通过，从验收开始</option><option value="acceptance">正在验收，从验收开始</option><option value="execution">正在执行，从申报成功后开始</option><option value="application_success">已申报成功，确认是否需要执行</option><option value="application">仍在申报，从申报报备开始</option></select></label>
-        <label v-if="initialization.stage === 'application_success'">是否需要后续执行<select v-model="initialization.executionChoice" :disabled="busy"><option>待确认</option><option>需要执行</option><option>无需执行</option></select></label>
-        <template v-if="initialization.stage === 'accepted' || initialization.stage === 'application_success'">
-          <label>{{ initialization.stage === 'accepted' ? '实际验收日期' : '实际申报成功日期' }}<input v-model="initialization.actualDate" type="date" :max="today" :disabled="busy" /></label>
-          <label>{{ initialization.stage === 'accepted' ? '验收通过结果' : '申报成功结果' }}<textarea v-model="initialization.result" rows="3" required :disabled="busy" /></label>
-          <label>结果依据<textarea v-model="initialization.evidence" rows="2" :disabled="busy" /></label>
-          <p class="section-hint">未知历史日期可留空。已验收项目直接进入评价；是否执行由你确认。</p>
+        <label>项目当前进度<select v-model="initialization.stage" required :disabled="busy"><option value="" disabled>请选择当前进度</option><option value="accepted">已完成验收，从验收开始</option><option value="closed">已完成结题，从结题开始</option><option value="application_success">申报成功，从申报成功开始，确认是否执行</option><option value="application">申报中，从申报报备开始</option></select></label>
+        <label v-if="initialization.stage" class="reset-confirmation"><input v-model="initialization.terminated" type="checkbox" :disabled="busy" /><span>项目已终止，仅记录终止结果</span></label>
+        <template v-if="!initialization.terminated">
+          <label v-if="initialization.stage === 'accepted'">评价进度<select v-model="initialization.evaluationCompleted" :disabled="busy"><option :value="false">尚未完成评价，继续评价</option><option :value="true">已完成评价，结束流程</option></select></label>
+          <label v-if="initialization.stage === 'application_success'">是否需要后续执行<select v-model="initialization.executionChoice" :disabled="busy"><option>待确认</option><option>需要执行</option><option>无需执行</option></select></label>
+          <label v-if="initialization.stage === 'application_success' && initialization.executionChoice === '需要执行'">最近一个已完成的执行节点<select v-model="initialization.lastCompletedCode" :disabled="busy"><option value="">尚未完成执行节点，从申报成功继续</option><option v-for="node in executionHistory" :key="node.code" :value="node.code">已完成{{ node.name }}，从该节点继续</option></select></label>
+          <template v-if="initialization.stage === 'application'">
+            <label>申报结果<select v-model="initialization.applicationFailed" :disabled="busy"><option :value="false">仍在申报，继续推进</option><option :value="true">已确认申报失败，结束流程</option></select></label>
+            <label v-if="!initialization.applicationFailed">最近一个已完成的申报节点<select v-model="initialization.lastCompletedCode" :disabled="busy"><option value="">尚未完成申报节点，从申报报备开始</option><option v-for="node in applicationHistory" :key="node.code" :value="node.code">已完成{{ node.name }}，从该节点继续</option></select></label>
+          </template>
         </template>
-        <div v-if="initializationNodes.length" class="initialization-preview"><strong>将生成的节点</strong><p>{{ initializationNodes.join(' → ') }}</p><small>起点之前的节点不生成。后续节点按实际结果继续生成。</small></div>
-        <label class="reset-confirmation"><input v-model="initialization.confirmReset" type="checkbox" required :disabled="busy" /><span>确认清除本项目旧节点、计划、周期跟进、推进记录和问题记录，再按所选起点初始化。</span></label>
+        <template v-if="initializationMilestone">
+          <label>实际{{ initializationMilestone.name }}日期<input v-model="initialization.actualDate" type="date" :max="today" :disabled="busy" /></label>
+          <label>{{ initializationMilestone.name }}结果<textarea v-model="initialization.result" rows="3" required :disabled="busy" /></label>
+          <label>结果依据<textarea v-model="initialization.evidence" rows="2" :disabled="busy" /></label>
+          <p class="section-hint">请填写已确认的历史结果，未知日期可留空。历史完成节点不补造工作计划。</p>
+        </template>
+        <div v-if="initializationNodes.length" class="initialization-preview"><strong>将生成的节点</strong><p>{{ initializationNodes.join(' → ') }}</p><small>保留最近一个已完成节点和后续待推进节点。验收通过后再生成评价。</small></div>
       </div>
-      <footer><button type="button" class="secondary" :disabled="busy" @click="closeManagement('initialization')">暂不初始化</button><button class="primary" :disabled="busy || !initialization.stage || !initialization.confirmReset">{{ busy ? '初始化中…' : '确认并生成节点' }}</button></footer>
+      <footer><button type="button" class="secondary" :disabled="busy" @click="closeManagement('initialization')">暂不初始化</button><button class="primary" :disabled="busy || !initialization.stage">{{ busy ? '初始化中…' : '确认并生成节点' }}</button></footer>
     </form>
   </div>
   <div v-if="planEditor" class="overview-modal" @mousedown.self="closeManagement('node')"><form class="overview-dialog" role="dialog" aria-modal="true" @submit.prevent="saveNode"><header><h3>{{ nodeEditor ? '维护项目节点' : plan.workflow ? '插入事件节点' : '新增项目节点' }}</h3><button type="button" class="icon-close" @click="closeManagement('node')">×</button></header><div class="dialog-body"><p v-if="error" class="overview-error" role="alert">{{ error }}</p>
@@ -265,19 +279,7 @@ onMounted(load)
     <p v-if="nodeEditor && plan.workflow" class="section-hint">完成前须将本节点的计划逐项完成或明确跳过。周期跟进不阻塞主流程。</p>
   </div><footer><button type="button" class="secondary" @click="closeManagement('node')">取消</button><button class="primary" :disabled="busy">{{ busy ? '保存中…' : '保存节点' }}</button></footer></form></div>
   <div v-if="actionEditor" class="overview-modal" @mousedown.self="closeManagement('action')"><form class="overview-dialog" role="dialog" aria-modal="true" @submit.prevent="saveAction"><header><div><h3>{{ editingAction ? '更新计划动作' : '新增计划动作' }}</h3><p class="dialog-context">{{ actionEditor.name }}</p></div><button type="button" class="icon-close" @click="closeManagement('action')">×</button></header><div class="dialog-body"><p v-if="error" class="overview-error" role="alert">{{ error }}</p><label>动作名称<input v-model="actionDraft.name" :readonly="!!editingAction?.standard" required placeholder="例如：跟踪审查结果" /></label><label>计划完成日期<input v-model="actionDraft.plannedEndDate" type="date" :required="!editingAction?.standard" /></label><label>实际完成日期<input v-model="actionDraft.actualEndDate" type="date" /></label><label>计划状态<select aria-label="计划状态" v-model="actionDraft.status"><option>未完成</option><option>进行中</option><option>已完成</option><option v-if="plan.workflow">已跳过</option><option v-else>已取消</option></select></label><label>{{ actionDraft.status === '已跳过' ? '跳过原因' : '计划结果' }}<textarea v-model="actionDraft.result" :required="actionDraft.status === '已跳过'" rows="3" placeholder="记录动作带来的结果" /></label><label>下一步计划<textarea v-model="actionDraft.nextPlan" rows="2" /></label><label>依据或引用<input v-model="actionDraft.reference" placeholder="通知、编号或文件名称" /></label></div><footer><button type="button" class="secondary" @click="closeManagement('action')">取消</button><button class="primary" :disabled="busy">保存计划动作</button></footer></form></div>
-  <div v-if="templateEditor" class="overview-modal" @mousedown.self="closeManagement('template')">
-    <form class="overview-dialog template-dialog" role="dialog" aria-modal="true" @submit.prevent="saveTemplate">
-      <header><div><h3>{{ templateMode === 'apply' ? '应用项目模板' : '另存为新模板' }}</h3><p class="dialog-context">{{ templateMode === 'apply' ? '选择模板，预览节点后应用到当前项目。' : '保存当前流程结构为独立模板，原模板保留。' }}</p></div><button type="button" class="icon-close" @click="closeManagement('template')">×</button></header>
-      <div class="dialog-body"><p v-if="error" class="overview-error" role="alert">{{ error }}</p>
-        <template v-if="templateMode === 'apply'">
-          <label v-if="availableTemplates.length">选择模板<select v-model="selectedTemplateId"><option v-for="template in availableTemplates" :key="template.id" :value="template.id">{{ template.name }}</option></select></label>
-          <p v-else class="muted">当前项目类型暂无模板，可先建立节点，再另存为模板。</p>
-          <template v-if="selectedTemplate"><p class="template-description">{{ selectedTemplate.description || '未填写模板说明' }}</p><div class="template-preview-heading">节点预览 <span>{{ selectedTemplate.nodes.length }} 个节点</span></div><ol class="template-preview"><li v-for="(node,index) in selectedTemplate.nodes" :key="index"><span>{{ String(index+1).padStart(2,'0') }}</span><div><strong>{{ node.name }}</strong><small v-if="node.phase">{{ node.phase }}</small><p v-if="node.description">{{ node.description }}</p></div></li></ol><p class="template-apply-note">{{ safeNodes.length ? '应用后替换当前尚无业务记录的节点结构；已有进展、动作或完成记录的计划会保留，不能替换。' : '应用后建立当前项目的独立节点，首个节点自动开始。' }}模板中的日期和执行记录不会带入。</p></template>
-        </template>
-        <template v-else><label>模板名称<input v-model="templateDraft.name" required placeholder="例如：科技项目申报流程" /></label><label>项目类型<input v-model="templateDraft.projectType" required placeholder="例如：科技项目" /></label><label>模板说明<textarea v-model="templateDraft.description" rows="2" /></label><div class="template-node-editor"><div class="template-node-head"><strong>节点顺序</strong><button type="button" class="text-button" @click="addTemplateNode">＋ 增加节点</button></div><div v-for="(node,index) in templateNodes" :key="index" class="template-node-row"><b>{{ String(index+1).padStart(2,'0') }}</b><input v-model="node.phase" placeholder="阶段" /><input v-model="node.name" placeholder="节点名称" required /><button type="button" class="icon-close small" @click="removeTemplateNode(index)">×</button></div></div></template>
-      </div><footer><button type="button" class="secondary" @click="closeManagement('template')">取消</button><button class="primary" :disabled="busy || (templateMode === 'apply' && !selectedTemplate)">{{ busy ? '处理中…' : templateMode === 'apply' ? '应用模板' : '另存为' }}</button></footer>
-    </form>
-  </div>
+
 </template>
 
 <style scoped>

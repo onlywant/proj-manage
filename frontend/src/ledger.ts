@@ -54,7 +54,7 @@ export function ledgerDateValue(project: ProjectSummary, key: LedgerDateKey): st
 
 export const ledgerFields = [
   { key: 'name', label: '项目名称', width: 280 },
-  { key: 'status', label: '阶段／状态', width: 150 },
+  { key: 'status', label: '项目状态', width: 150 },
   { key: 'type', label: '项目类型', width: 150 },
   { key: 'people', label: '部门／负责人', width: 180 },
   { key: 'progress', label: '最新跟进', width: 320 },
@@ -68,6 +68,20 @@ export const ledgerFields = [
 export type LedgerKey = typeof ledgerFields[number]['key']
 export type LedgerColumnKey = LedgerKey | LedgerDateKey
 export const defaultLedgerKeys: LedgerKey[] = ['name', 'status', 'type', 'people', 'progress']
+export function ledgerExportTable(projects: ProjectSummary[], keys: LedgerColumnKey[]): string[][] {
+  const fields = [...ledgerFields, ...ledgerDateFields]
+  const columns = keys.flatMap(key => {
+    switch (key) {
+      case 'name': return [{ label:'项目名称', value:(p:ProjectSummary)=>p.projectName }]
+      case 'status': return [{ label:'项目状态', value:(p:ProjectSummary)=>p.projectStatus || '' }]
+      case 'type': return [{ label:'项目类型', value:(p:ProjectSummary)=>p.projectType || '' }]
+      case 'people': return [{ label:'公司内牵头部门', value:(p:ProjectSummary)=>p.responsibleDepartment || '' }, { label:'公司内项目负责人', value:(p:ProjectSummary)=>p.projectManager || '' }]
+      case 'progress': return [{ label:'最新进展', value:(p:ProjectSummary)=>p.latestProgress || '' }, { label:'跟进日期', value:(p:ProjectSummary)=>(p.lastStatusAt || '').slice(0,10) }]
+      default: return [{ label:fields.find(field=>field.key===key)!.label, value:(p:ProjectSummary)=>ledgerValues(p,key).filter(Boolean).join('；') }]
+    }
+  })
+  return [columns.map(c=>c.label),...projects.map(p=>columns.map(c=>c.value(p)))]
+}
 export function ledgerValues(project: ProjectSummary, key: LedgerColumnKey): string[] {
   if (ledgerDateFields.some(field => field.key === key)) return [ledgerDateValue(project, key as LedgerDateKey)]
   switch (key) {

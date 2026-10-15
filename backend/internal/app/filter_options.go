@@ -5,7 +5,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Options cover the entire ledger, not just the current page or configured dictionaries.
@@ -34,7 +33,7 @@ func (s *Server) projectFilterOptions(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	keys := []string{"projectClassification", "projectType", "supervisingUnit", "projectSource", "projectStatus", "responsibleDepartment", "projectManager", "projectYear", "undertakingRole", "undertakingCompany", "technicalDirection", "hasMatching", "healthStatus"}
+	keys := []string{"projectClassification", "projectType", "supervisingUnit", "projectSource", "projectStatus", "responsibleDepartment", "projectManager", "projectYear", "undertakingRole", "undertakingCompany", "technicalDirection", "hasMatching"}
 	sets := map[string]map[string]bool{}
 	for _, key := range keys {
 		sets[key] = map[string]bool{}
@@ -44,9 +43,6 @@ func (s *Server) projectFilterOptions(w http.ResponseWriter, r *http.Request) {
 		if p.ProjectYear > 0 {
 			values["projectYear"] = strconv.Itoa(p.ProjectYear)
 		}
-		item := s.enrichProject(p, time.Now().Format("2006-01-02"))
-		values["healthStatus"] = item.Health.Status
-		values["projectStatus"] = item.Project.ProjectStatus
 		for key, value := range values {
 			if strings.TrimSpace(value) != "" {
 				sets[key][value] = true
@@ -61,5 +57,6 @@ func (s *Server) projectFilterOptions(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Strings(result[key])
 	}
+	result["projectStatus"] = projectStatuses()
 	jsonOut(w, 200, result)
 }
