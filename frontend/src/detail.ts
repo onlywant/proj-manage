@@ -1,4 +1,15 @@
-import type { Project } from './types'
+import type { ModuleRecord, Project } from './types'
+
+// Sum decimal amounts in millionths to preserve all six supported decimal places.
+export function sumTopicUsage(records: (ModuleRecord | undefined)[], key: 'nationalActual' | 'selfActual' | 'matchingActual'): string {
+  if (!records.length || records.some(record => !record || record[key] === '' || record[key] == null)) return ''
+  const total = records.reduce((sum, record) => {
+    const [whole, fraction = ''] = record![key].split('.')
+    return sum + BigInt(whole) * 1000000n + BigInt(fraction.padEnd(6, '0'))
+  }, 0n)
+  const fraction = (total % 1000000n).toString().padStart(6, '0').replace(/0+$/, '')
+  return (total / 1000000n).toString() + (fraction ? '.' + fraction : '')
+}
 
 export const detailDates: { key: keyof Project | 'extendedEndDate'; label: string; planned?: boolean; unsupported?: boolean }[] = [
   { key: 'applicationDate', label: '申报日期' },

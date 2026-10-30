@@ -30,6 +30,19 @@ test('combined fields match any component, tags match names, and blank keywords 
   assert.equal(matchingProjects(projects, { progress: 'Alice' }).length, 0)
 })
 
+test('multi-select filters OR values in one field, AND separate fields and match selected values exactly', () => {
+  const options = [
+    { projectName: '甲', projectType: '科技', specificType: '智能制造', supervisingUnit: '主管甲' },
+    { projectName: '乙', projectType: '研发', specificType: '重点研发', supervisingUnit: '主管乙' },
+    { projectName: '丙', projectType: '研发', specificType: '通用研发', supervisingUnit: '主管乙' },
+  ]
+  assert.deepEqual(
+    matchingProjects(options, {}, [], { type: ['科技', '重点研发'], supervisingUnit: ['主管乙'] }).map(p => p.projectName),
+    ['乙'],
+  )
+  assert.deepEqual(matchingProjects(options, {}, [], { type: ['科'] }), [])
+})
+
 test('sorting keeps missing values last in either direction and does not mutate source rows', () => {
   const input = [{ projectName: '项目10', projectSource: '' }, { projectName: '项目2', projectSource: 'B' }, { projectName: '项目1', projectSource: 'A' }]
   assert.deepEqual(sortedProjects(input, 'name', 'asc').map(p => p.projectName), ['项目1', '项目2', '项目10'])

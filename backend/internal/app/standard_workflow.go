@@ -301,8 +301,8 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 			badRequest(w, "主节点必须按顺序推进")
 			return
 		}
-		if in.Status != "已完成" {
-			badRequest(w, "未开始节点只能在确认完成时直接结束")
+		if in.Status != "进行中" && in.Status != "已完成" && in.Status != "已跳过" {
+			badRequest(w, "未开始节点只能开始、确认完成或明确跳过")
 			return
 		}
 	}

@@ -66,6 +66,8 @@ export const ledgerFields = [
   { key: 'tags', label: '标签', width: 180 },
 ] as const
 export type LedgerKey = typeof ledgerFields[number]['key']
+export type LedgerMultiSelectKey = 'status' | 'type' | 'projectClassification' | 'supervisingUnit' | 'projectSource'
+export type LedgerSelectedFilters = Partial<Record<LedgerMultiSelectKey, string[]>>
 export type LedgerColumnKey = LedgerKey | LedgerDateKey
 export const defaultLedgerKeys: LedgerKey[] = ['name', 'status', 'type', 'people', 'progress']
 export function ledgerExportTable(projects: ProjectSummary[], keys: LedgerColumnKey[]): string[][] {
@@ -94,10 +96,12 @@ export function ledgerValues(project: ProjectSummary, key: LedgerColumnKey): str
     default: return [project[key] || '']
   }
 }
-export function matchingProjects(projects: ProjectSummary[], keywords: Partial<Record<LedgerKey, string>>, dateConditions: LedgerDateCondition[] = []): ProjectSummary[] {
+export function matchingProjects(projects: ProjectSummary[], keywords: Partial<Record<LedgerKey, string>>, dateConditions: LedgerDateCondition[] = [], selectedFilters: LedgerSelectedFilters = {}): ProjectSummary[] {
   if (dateConditions.some(condition => dateConditionError(condition))) return []
   const conditions = dateConditions.map(normalizeDateCondition)
   return projects.filter(project => ledgerFields.every(({ key }) => {
+    const selected = selectedFilters[key as LedgerMultiSelectKey]
+    if (selected?.length) return ledgerValues(project, key).some(value => selected.includes(value))
     const keyword = (keywords[key] || '').trim().toLocaleLowerCase()
     return !keyword || ledgerValues(project, key).some(value => value.toLocaleLowerCase().includes(keyword))
   }) && conditions.every(condition => {

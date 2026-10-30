@@ -204,10 +204,9 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 			`DELETE FROM project_progress_records WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?)`,
 			`DELETE FROM project_issues WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?)`,
 			`DELETE FROM project_plans WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?)`,
-			`DELETE FROM audit_logs WHERE (project_id=(SELECT project_id FROM projects WHERE project_name=?) OR (project_id='' AND project_name=?)) AND object_type IN ('project_plan','plan_node','plan_action','workflow_status','workflow_followup','issue','progress')`,
 		} {
 			args := []any{p.ProjectName}
-			if strings.Contains(q, "OR issue_id") || strings.Contains(q, "DELETE FROM audit_logs") {
+			if strings.Contains(q, "OR issue_id") {
 				args = append(args, p.ProjectName)
 			}
 			if _, err = tx.Exec(q, args...); err != nil {

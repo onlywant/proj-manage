@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import * as XLSX from 'xlsx'
+import { api } from './api'
 import type { ProjectSummary } from './types'
 import LedgerTimeFilters from './LedgerTimeFilters.vue'
-import { dateConditionError, dateConditionLabel, defaultLedgerKeys, ledgerExportTable, ledgerDateFields, ledgerFields, ledgerValues, matchingProjects, normalizeDateCondition, sortedProjects } from './ledger'
-import type { LedgerDateCondition, LedgerKey } from './ledger'
+import LedgerMultiSelect from './LedgerMultiSelect.vue'
+import { dateConditionError, ledgerFields, ledgerValues, matchingProjects, normalizeDateCondition } from './ledger'
+import type { LedgerDateCondition, LedgerKey, LedgerMultiSelectKey, LedgerSelectedFilters } from './ledger'
 
 const props = defineProps<{ projects: ProjectSummary[]; loading: boolean; error: string; projectStatuses: string[] }>()
 const emit = defineEmits<{ open: [project: ProjectSummary]; create: []; retry: [] }>()
@@ -14,9 +15,15 @@ function restore(): Record<string, any> {
   try { return JSON.parse(sessionStorage.getItem(storageKey) || '{}') || {} } catch { return {} }
 }
 const saved = restore()
+const multiSelectKeys: LedgerMultiSelectKey[] = ['projectClassification', 'type', 'supervisingUnit', 'projectSource', 'status']
 const dateConditions = ref<LedgerDateCondition[]>(Array.isArray(saved.dateConditions) ? saved.dateConditions.filter((condition: any) => condition && typeof condition.from === 'string' && typeof condition.to === 'string' && !dateConditionError(condition)).map(normalizeDateCondition) : [])
-const keywords = reactive<Partial<Record<LedgerKey, string>>>(Object.fromEntries(ledgerFields.map(({ key }) => [key, typeof saved.keywords?.[key] === 'string' ? saved.keywords[key] : ''])))
+const keywords = reactive<Partial<Record<LedgerKey, string>>>(Object.fromEntries(ledgerFields.map(({ key }) => [key, multiSelectKeys.includes(key as LedgerMultiSelectKey) ? '' : typeof saved.keywords?.[key] === 'string' ? saved.keywords[key] : ''])))
 const appliedKeywords = ref({ ...keywords })
+const selectedFilters = ref<LedgerSelectedFilters>(Object.fromEntries(multiSelectKeys.map(key => {
+  const stored = saved.selectedFilters?.[key]
+  const legacy = saved.keywords?.[key]
+  return [key, Array.isArray(stored) ? [...new Set(stored.filter((value: unknown): value is string => typeof value === 'string'))] : typeof legacy === 'string' && legacy ? [legacy] : []]
+})) as LedgerSelectedFilters)
 const currentNodeFilter = ref(typeof saved.currentNodeFilter === 'string' ? saved.currentNodeFilter : '')
 const issueFilter = ref(typeof saved.issueFilter === 'string' ? saved.issueFilter : '')
 const selectedProjects = ref<ProjectSummary[]>([])
@@ -24,7 +31,7 @@ const sortKey = ref<any>('name')
 const sortOrder = ref<'asc' | 'desc'>(saved.sortOrder === 'desc' ? 'desc' : 'asc')
 const columns = computed(() => [{ key: 'name', label: '项目名称' }, { key: 'progress', label: '进度' }, { key: 'currentNode', label: '当前节点' }, { key: 'issues', label: '问题' }] as const)
 const rows = computed(() => {
-  const filtered = matchingProjects(props.projects, appliedKeywords.value, dateConditions.value).filter(project => {
+  const filtered = matchingProjects(props.projects, appliedKeywords.value, dateConditions.value, selectedFilters.value).filter(project => {
     if (currentNodeFilter.value && nodeLabel(project) !== currentNodeFilter.value) return false
     if (issueFilter.value === 'has' && !(project.issueCount || 0)) return false
     if (issueFilter.value === 'none' && (project.issueCount || 0)) return false
@@ -46,7 +53,7 @@ const filtersExpanded = ref(false)
 const primaryFilterKeys: LedgerKey[] = ['projectClassification', 'type', 'supervisingUnit', 'projectSource', 'status']
 const primaryFilters = computed(() => primaryFilterKeys.map(key => ledgerFields.find(field => field.key === key)!))
 const additionalFilters = computed(() => ledgerFields.filter(field => field.key !== 'name' && !primaryFilterKeys.includes(field.key)))
-const activeFilterCount = computed(() => Object.values(appliedKeywords.value).filter(value => value?.trim()).length + dateConditions.value.length + (currentNodeFilter.value ? 1 : 0) + (issueFilter.value ? 1 : 0))
+const activeFilterCount = computed(() => Object.values(appliedKeywords.value).filter(value => value?.trim()).length + multiSelectKeys.filter(key => selectedFilters.value[key]?.length).length + dateConditions.value.length + (currentNodeFilter.value ? 1 : 0) + (issueFilter.value ? 1 : 0))
 function progressNodesFor(project: ProjectSummary) {
   const source = project.progressNodes || []
   return Array.from({ length: LEDGER_NODE_COUNT }, (_, index) => source[index] || '未开始')
@@ -61,11 +68,12 @@ function nodeLabel(project: ProjectSummary) {
 }
 function nodeState(project: ProjectSummary, index: number) { return progressNodesFor(project)[index] }
 function issueLabel(project: ProjectSummary) { return project.issueCount ? `${project.issueCount} 个问题` : '无问题' }
-function filterOptions(key: LedgerKey) { if (key === 'status') return props.projectStatuses; return [...new Set(props.projects.flatMap(project => ledgerValues(project, key)).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN')) }
+function filterOptions(key: LedgerKey) { const values = key === 'status' ? props.projectStatuses : props.projects.flatMap(project => ledgerValues(project, key)); return [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN')) }
+function setSelectedFilter(key: LedgerMultiSelectKey, values: string[]) { selectedFilters.value[key] = values }
 const composing = new Set<string>()
 let timer: ReturnType<typeof setTimeout> | undefined
 function persist() {
-  try { sessionStorage.setItem(storageKey, JSON.stringify({ keywords: appliedKeywords.value, dateConditions: dateConditions.value, currentNodeFilter: currentNodeFilter.value, issueFilter: issueFilter.value, sortKey: sortKey.value, sortOrder: sortOrder.value, top: scrollArea.value?.scrollTop || 0, left: scrollArea.value?.scrollLeft || 0 })) } catch { /* Storage is optional. */ }
+  try { sessionStorage.setItem(storageKey, JSON.stringify({ keywords: appliedKeywords.value, selectedFilters: selectedFilters.value, dateConditions: dateConditions.value, currentNodeFilter: currentNodeFilter.value, issueFilter: issueFilter.value, sortKey: sortKey.value, sortOrder: sortOrder.value, top: scrollArea.value?.scrollTop || 0, left: scrollArea.value?.scrollLeft || 0 })) } catch { /* Storage is optional. */ }
 }
 function applyKeywords() {
   clearTimeout(timer)
@@ -77,31 +85,27 @@ function applyKeywords() {
 function scheduleKeywords() { clearTimeout(timer); if (!composing.size) timer = setTimeout(applyKeywords, 250) }
 function startComposition(key: string) { composing.add(key); clearTimeout(timer) }
 function endComposition(key: string) { composing.delete(key); scheduleKeywords() }
-function clearFilters() { for (const field of ledgerFields) keywords[field.key] = ''; dateConditions.value = []; currentNodeFilter.value = ''; issueFilter.value = ''; applyKeywords() }
+function clearFilters() { for (const field of ledgerFields) keywords[field.key] = ''; for (const key of multiSelectKeys) selectedFilters.value[key] = []; dateConditions.value = []; currentNodeFilter.value = ''; issueFilter.value = ''; applyKeywords(); persist() }
 function sort(key: any) { sortOrder.value = sortKey.value === key && sortOrder.value === 'asc' ? 'desc' : 'asc'; sortKey.value = key }
 watch(dateConditions, () => { if (scrollArea.value) scrollArea.value.scrollTop = 0; persist() })
+watch(selectedFilters, () => { if (scrollArea.value) scrollArea.value.scrollTop = 0; persist() }, { deep: true })
 const exportError = ref('')
-function exportLedger() {
+const exportBusy = ref(false)
+async function exportLedger() {
+  if (exportBusy.value) return
   exportError.value = ''
+  const ids = selectedRows.value.map(project => project.id)
+  if (!ids.length) { exportError.value = '请先勾选需要导出的项目'; return }
+  if (ids.some(id => !id)) { exportError.value = '项目信息不完整，请刷新后重试'; return }
+  exportBusy.value = true
   try {
-    const exportRows = selectedRows.value.length ? selectedRows.value : rows.value
-    const data = ledgerExportTable(exportRows, [...defaultLedgerKeys, ...ledgerDateFields.filter(field => dateConditions.value.some(condition => condition.field === field.key)).map(field => field.key)])
-    const book = XLSX.utils.book_new()
-    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(data), '当前台账')
-    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([
-      ['生成时间', new Date().toISOString()], ['全部项目数量', props.projects.length], ['匹配项目数量', rows.value.length],
-      ['排序', columns.value.find(field => field.key === sortKey.value)?.label || sortKey.value, sortOrder.value === 'asc' ? '升序' : '降序'],
-      ['导出项目数量', exportRows.length],
-      ['口径', selectedRows.value.length ? '当前选中项目' : '当前全部匹配项目'],
-      ...ledgerFields.filter(field => appliedKeywords.value[field.key]?.trim()).map(field => ['包含关键词', field.label, appliedKeywords.value[field.key]!.trim()]),
-      ...dateConditions.value.map(condition => ['时间筛选', dateConditionLabel(condition)]),
-    ]), '筛选与口径')
-    const bytes = XLSX.write(book, { bookType: 'xlsx', type: 'array' })
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }))
+    const { blob, filename } = await api.exportLedger(ids as string[])
+    const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
-    link.href = url; link.download = '项目台账.xlsx'; document.body.appendChild(link); link.click(); link.remove()
+    link.href = url; link.download = filename; document.body.appendChild(link); link.click(); link.remove()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-  } catch { exportError.value = '台账导出失败，请重试' }
+  } catch (error) { exportError.value = error instanceof Error ? error.message : '台账导出失败，请重试' }
+  finally { exportBusy.value = false }
 }
 watch([sortKey, sortOrder], persist)
 async function restoreScroll() { await nextTick(); if (scrollArea.value) { scrollArea.value.scrollTop = Number(saved.top) || 0; scrollArea.value.scrollLeft = Number(saved.left) || 0 } }
@@ -112,14 +116,14 @@ onUnmounted(() => { clearTimeout(timer) })
 
 <template>
   <section class="project-ledger page-shell">
-    <header class="page-heading"><h1>项目台账</h1><div class="ledger-tools"><slot name="import"/><button :disabled="loading || !!error || !rows.length" @click="exportLedger">{{ selectedRows.length ? '导出所选台账' : '导出台账' }}</button><button class="primary command compact-command" @click="emit('create')">新建项目</button></div></header>
+    <header class="page-heading"><h1>项目台账</h1><div class="ledger-tools"><slot name="import"/><button :disabled="loading || !!error || !selectedRows.length || exportBusy" title="勾选项目后，导出基本信息、时间信息和资金信息，每行一个项目" :aria-busy="exportBusy" @click="exportLedger">{{ exportBusy ? '导出中…' : '导出所选台账' }}</button><button class="primary command compact-command" @click="emit('create')">新建项目</button></div></header>
     <section class="filter-panel"><div class="filter-grid ledger-filter-grid" :class="{ expanded: filtersExpanded }">
       <label class="search"><span>项目名称 / 编号 / WBS号</span><input v-model="keywords.name" aria-label="项目名称关键词" placeholder="搜索台账" @input="scheduleKeywords" @keyup.enter="applyKeywords" @compositionstart="startComposition('name')" @compositionend="endComposition('name')"></label>
-      <label v-for="(field, index) in primaryFilters" :key="field.key" class="ledger-filter-field" :class="'filter-priority-' + index"><span>{{ field.label }}</span><select v-model="keywords[field.key]" :aria-label="field.label + '筛选'" @change="applyKeywords"><option value="">全部</option><option v-if="keywords[field.key] && !filterOptions(field.key).includes(keywords[field.key]!)" :value="keywords[field.key]">{{ keywords[field.key] }}</option><option v-for="value in filterOptions(field.key)" :key="value" :value="value">{{ value }}</option></select></label>
+      <LedgerMultiSelect v-for="(field, index) in primaryFilters" :key="field.key" :class="'filter-priority-' + index" :label="field.label" :options="filterOptions(field.key)" :model-value="selectedFilters[field.key as LedgerMultiSelectKey] || []" @update:model-value="setSelectedFilter(field.key as LedgerMultiSelectKey, $event)" />
       <template v-if="filtersExpanded"><label v-for="field in additionalFilters" :key="field.key"><span>{{ field.label }}</span><input v-model="keywords[field.key]" :aria-label="field.label + '关键词'" placeholder="包含关键词" @input="scheduleKeywords" @keyup.enter="applyKeywords" @compositionstart="startComposition(field.key)" @compositionend="endComposition(field.key)"></label><label><span>当前节点</span><select v-model="currentNodeFilter" aria-label="当前节点筛选" @change="persist"><option value="">全部</option><option v-for="node in [...new Set(props.projects.map(nodeLabel))].sort((a,b)=>a.localeCompare(b,'zh-CN'))" :key="node" :value="node">{{ node }}</option></select></label><label><span>问题情况</span><select v-model="issueFilter" aria-label="问题情况筛选" @change="persist"><option value="">全部</option><option value="has">有未解决问题</option><option value="none">无未解决问题</option></select></label></template>
       <div class="filter-actions"><select v-model="sortKey" aria-label="排序方式"><option v-for="field in columns" :key="field.key" :value="field.key">{{ field.label }}</option></select><button class="primary" @click="applyKeywords">查询</button><button @click="clearFilters">清除筛选</button><button :aria-expanded="filtersExpanded" @click="filtersExpanded = !filtersExpanded">{{ filtersExpanded ? '收起' : '更多筛选' }} <b v-if="activeFilterCount">{{ activeFilterCount }}</b></button></div>
     </div><LedgerTimeFilters v-model="dateConditions" /></section>
-    <div class="export-toolbar"><span class="ledger-count" aria-live="polite">全部 {{ projects.length }} 个项目 · 当前匹配 {{ rows.length }} 个<span v-if="selectedRows.length"> · 已选 {{ selectedRows.length }} 个</span></span></div>
+    <div class="export-toolbar"><span class="ledger-count" aria-live="polite">全部 {{ projects.length }} 个项目 · 当前匹配 {{ rows.length }} 个<span v-if="selectedRows.length"> · 已选 {{ selectedRows.length }} 个</span><span v-else> · 勾选项目后可导出台账</span></span></div>
     <div v-if="!filtersExpanded && additionalFilters.some(field => appliedKeywords[field.key]?.trim())" class="ledger-tools applied-filters"><span v-for="field in additionalFilters.filter(field => appliedKeywords[field.key]?.trim())" :key="field.key" class="filter-chip">{{ field.label }}：{{ appliedKeywords[field.key] }}<button :aria-label="'清除' + field.label + '筛选'" @click="keywords[field.key] = ''; applyKeywords()">×</button></span></div>
     <p v-if="error || exportError" role="alert" class="ledger-error">{{ error || exportError }} <button v-if="error" @click="emit('retry')">重新加载</button></p>
     <div v-if="loading" class="ledger-state" role="status">正在加载全部项目…</div>

@@ -69,7 +69,7 @@ func TestCurrentExportOmitsInternalFieldsAndIncludesCurrentModules(t *testing.T)
 		t.Fatal(topics)
 	}
 	funds, _ := f.GetRows("资金要求与使用")
-	if len(funds) != 2 || !strings.Contains(strings.Join(funds[1], "/"), "7") {
+	if len(funds) != 3 || funds[1][1] != "本单位总体" || !strings.Contains(strings.Join(funds[2], "/"), "7") {
 		t.Fatal(funds)
 	}
 	nodes, _ := f.GetRows("项目节点")
@@ -98,7 +98,7 @@ func TestExportAsOfCurrentRevisionsAndHistory(t *testing.T) {
 	}
 	defer f.Close()
 	rs, _ := f.GetRows("资金要求与使用")
-	if len(rs) != 2 || strings.Contains(strings.Join(rs[1], "/"), "2026-01-03") {
+	if len(rs) != 3 || rs[1][1] != "本单位总体" || strings.Contains(strings.Join(rs[2], "/"), "2026-01-03") {
 		t.Fatal(rs)
 	}
 	formula, _ := f.GetCellFormula("基本信息", "A2")

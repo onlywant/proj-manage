@@ -181,6 +181,21 @@ func buildProjectWorkbook(details []ProjectDetail, history, template bool) ([]by
 			records := currentModuleRecords(d.ModuleRecords, d.AsOfDate)
 			if spec.Kind == "funding" && !spec.History {
 				records = currentFunding(d.ModuleRecords, d.AsOfDate)
+				if !template {
+					topicsOnly := []ModuleRecord{overallFunding(d.ModuleRecords, d.AsOfDate)}
+					for _, record := range records {
+						if record.TopicID != "" {
+							topicsOnly = append(topicsOnly, record)
+						}
+					}
+					records = topicsOnly
+				} else {
+					for i := range records {
+						if records[i].TopicID == "" {
+							records[i].NationalActual, records[i].SelfActual, records[i].MatchingActual = "", "", ""
+						}
+					}
+				}
 			}
 			if spec.History {
 				records = d.ModuleRecords
@@ -319,7 +334,7 @@ func buildProjectWorkbook(details []ProjectDetail, history, template bool) ([]by
 	if len(details) > 0 {
 		asOf = details[0].AsOfDate
 	}
-	if e := addWorkbookSheet(f, "导出说明", []any{"事项", "内容"}, [][]any{{"用途", mode}, {"数据截至日期", asOf}, {"截至日期口径", "资金、成果、跟进及状态按业务日期取数；基本资料、节点及问题采用当前维护值，不构成全项目历史还原"}, {"生成时间", time.Now().In(exportZone).Format("2006-01-02 15:04:05")}, {"资金口径", "本单位总体与课题分别维护，不相加；同课题不同期累计快照不得相加"}, {"未知数据", "空白表示未知，0表示确认无金额"}, {"回填规则", "使用收集模板回填；系统ID及版本不得修改；空白保留原值，清空请在详情维护"}}); e != nil {
+	if e := addWorkbookSheet(f, "导出说明", []any{"事项", "内容"}, [][]any{{"用途", mode}, {"数据截至日期", asOf}, {"截至日期口径", "资金、成果、跟进及状态按业务日期取数；基本资料、节点及问题采用当前维护值，不构成全项目历史还原"}, {"生成时间", time.Now().In(exportZone).Format("2006-01-02 15:04:05")}, {"资金口径", "本单位资金要求单独维护，累计使用按截至日期自动汇总各课题最新累计值；同课题不同期不相加；有课题金额未知时该类汇总留空；历史页保留原始维护记录"}, {"未知数据", "空白表示未知，0表示确认无金额"}, {"回填规则", "使用收集模板回填；系统ID及版本不得修改；空白保留原值，清空请在详情维护"}}); e != nil {
 		return nil, e
 	}
 	b, e := f.WriteToBuffer()
@@ -344,6 +359,7 @@ func (s *Server) exportProjects(w http.ResponseWriter, r *http.Request) {
 		AsOfDate   string   `json:"asOfDate"`
 		History    bool     `json:"history"`
 		Template   bool     `json:"template"`
+		Ledger     bool     `json:"ledger"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	if decode(r, &in) != nil || len(in.ProjectIDs) == 0 || len(in.ProjectIDs) > 5000 {
@@ -355,6 +371,10 @@ func (s *Server) exportProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	if !validDate(in.AsOfDate, true) {
 		badRequest(w, "统计日期无效")
+		return
+	}
+	if in.Ledger && (in.History || in.Template) {
+		badRequest(w, "台账导出不支持历史或收集模板模式")
 		return
 	}
 	tx, e := s.db.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
@@ -385,7 +405,12 @@ func (s *Server) exportProjects(w http.ResponseWriter, r *http.Request) {
 		internal(w, e)
 		return
 	}
-	data, e := buildProjectWorkbook(details, in.History, in.Template)
+	var data []byte
+	if in.Ledger {
+		data, e = buildLedgerWorkbook(details)
+	} else {
+		data, e = buildProjectWorkbook(details, in.History, in.Template)
+	}
 	if e != nil {
 		badRequest(w, e.Error())
 		return
@@ -393,6 +418,9 @@ func (s *Server) exportProjects(w http.ResponseWriter, r *http.Request) {
 	name := "项目资料"
 	if in.Template {
 		name = "项目收集模板"
+	}
+	if in.Ledger {
+		name = "项目台账"
 	}
 	filename := name + "_" + time.Now().In(exportZone).Format("20060102_150405") + ".xlsx"
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

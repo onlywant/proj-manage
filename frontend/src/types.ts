@@ -23,5 +23,5 @@ export interface ProjectFilters { keyword?: string; projectClassification?: stri
 export type LedgerFilterOptions = Record<string, string[]>
 export interface ProjectListResult { items: ProjectSummary[]; total: number; page: number; pageSize: number }
 export interface DictionaryData { importRoles?: string[]; deletePolicy?: string; projectStatuses?: string[]; outcomeCategories?: string[] }
-export interface AuditEntry { id: number; objectType: string; action: string; operator: string; operatorName: string; operatedAt: string; changes: Array<{ field: string; before: string; after: string }> }
+export interface AuditEntry { id: number; recordKey: string; objectType: string; action: string; operator: string; operatorName: string; operatedAt: string; changes: Array<{ field: string; before: string; after: string }> }
 export interface ImportRow { sourceSheet?: string; sheet: string; row: number; project: Record<string, unknown>; fields: Record<string,string>; record?: ModuleRecord; errors: string[]; warnings: string[]; exists: boolean }

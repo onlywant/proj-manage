@@ -21,7 +21,27 @@ func (s *Server) projectAudits(w http.ResponseWriter, r *http.Request) {
 		limit = 50
 	}
 	before, _ := strconv.ParseInt(r.URL.Query().Get("beforeId"), 10, 64)
-	rows, err := s.db.Query(`SELECT a.id,a.object_type,a.record_key,a.action,COALESCE(u.username,a.operator),COALESCE(u.name,a.operator),a.operated_at,a.before_json,a.after_json FROM audit_logs a LEFT JOIN users u ON u.id=a.operator WHERE a.project_id=? AND (?=0 OR a.id<?) ORDER BY a.id DESC LIMIT ?`, p.ID, before, before, limit)
+	query := `SELECT a.id,a.object_type,a.record_key,a.action,COALESCE(u.username,a.operator),COALESCE(u.name,a.operator),a.operated_at,a.before_json,a.after_json FROM audit_logs a LEFT JOIN users u ON u.id=a.operator WHERE a.project_id=? AND (?=0 OR a.id<?)`
+	args := []any{p.ID, before, before}
+	for _, filter := range []struct{ key, clause string }{
+		{"objectType", "a.object_type=?"}, {"action", "a.action=?"},
+		{"operator", "(instr(COALESCE(u.username,a.operator),?)>0 OR instr(COALESCE(u.name,a.operator),?)>0)"},
+		{"from", "substr(a.operated_at,1,10)>=?"}, {"to", "substr(a.operated_at,1,10)<=?"},
+	} {
+		if value := strings.TrimSpace(r.URL.Query().Get(filter.key)); value != "" {
+			if (filter.key == "from" || filter.key == "to") && !validDate(value, true) {
+				badRequest(w, "筛选日期无效")
+				return
+			}
+			query += " AND " + filter.clause
+			args = append(args, value)
+			if filter.key == "operator" {
+				args = append(args, value)
+			}
+		}
+	}
+	args = append(args, limit)
+	rows, err := s.db.Query(query+" ORDER BY a.id DESC LIMIT ?", args...)
 	if err != nil {
 		internal(w, err)
 		return
@@ -58,6 +78,13 @@ type AuditChange struct {
 }
 
 func auditChanges(kind string, before, after json.RawMessage) []AuditChange {
+	if kind == "tags" {
+		previous, next := auditDisplayJSON(before), auditDisplayJSON(after)
+		if previous == next {
+			return []AuditChange{}
+		}
+		return []AuditChange{{"项目标签", previous, next}}
+	}
 	models := map[string]any{"project": Project{}, "progress": ProgressRecord{}, "topic": ModuleRecord{}, "funding": ModuleRecord{}, "outcome": ModuleRecord{}}
 	t := reflect.TypeOf(models[kind])
 	labels := map[string]string{}
@@ -72,6 +99,16 @@ func auditChanges(kind string, before, after json.RawMessage) []AuditChange {
 	}
 	if kind == "progress" {
 		labels["nodeId"], labels["issueId"] = "关联节点", "关联问题"
+	}
+	if kind == "project" {
+		for key, label := range map[string]string{"serialNo": "序号", "managerId": "负责人账号", "region": "区域", "chokePoint": "卡点", "broadImpact": "总体影响", "externalSupportDepartment": "外部支持部门", "undertakingCompany": "承担公司", "technicalDirection": "技术方向", "matchingFunding": "配套资金"} {
+			labels[key] = label
+		}
+	}
+	if kind == "plan_node" || kind == "plan_action" || kind == "workflow_followup" || kind == "workflow_status" || kind == "project_plan" {
+		labels = map[string]string{
+			"name": "名称", "phase": "阶段", "sortOrder": "顺序", "plannedEndDate": "计划完成日期", "actualStartDate": "实际开始日期", "actualEndDate": "实际完成日期", "status": "状态", "completionResult": "完成结果", "completionEvidence": "完成依据", "blockedReason": "阻塞原因", "cancelledReason": "跳过原因", "eventReason": "新增原因", "applicationResult": "申报结果", "executionChoice": "执行选择", "reason": "原因", "result": "结果", "nextPlan": "下一步计划", "reference": "依据引用", "plannedDate": "计划跟进日期", "actualDate": "实际日期", "effectiveDate": "生效日期", "months": "跟进周期（月）", "start": "跟进开始日期", "followups": "周期跟进安排", "acceptanceDate": "验收日期", "evaluation": "评价状态", "stage": "初始化阶段", "lastCompletedCode": "最近完成节点", "evaluationCompleted": "已完成评价", "applicationFailed": "申报失败", "terminated": "已终止", "evidence": "依据", "confirmReset": "确认重置流程",
+		}
 	}
 	previous, next := map[string]any{}, map[string]any{}
 	_ = json.Unmarshal(before, &previous)
@@ -101,8 +138,34 @@ func auditChanges(kind string, before, after json.RawMessage) []AuditChange {
 
 func auditFieldDisplay(key string, value any) string { return auditDisplay(value) }
 
+func auditDisplayJSON(raw json.RawMessage) string {
+	var value any
+	_ = json.Unmarshal(raw, &value)
+	return auditDisplay(value)
+}
+
 func auditDisplay(value any) string {
-	if value == nil || value == "" {
+	if value == nil {
+		return "未填写"
+	}
+	if values, ok := value.([]any); ok {
+		parts := []string{}
+		for _, item := range values {
+			if tag, ok := item.(map[string]any); ok && tag["name"] != nil {
+				item = tag["name"]
+			}
+			parts = append(parts, auditDisplay(item))
+		}
+		if len(parts) == 0 {
+			return "未填写"
+		}
+		return strings.Join(parts, "；")
+	}
+	if _, ok := value.(map[string]any); ok {
+		raw, _ := json.MarshalIndent(value, "", "  ")
+		return string(raw)
+	}
+	if value == "" {
 		return "未填写"
 	}
 	if b, ok := value.(bool); ok {

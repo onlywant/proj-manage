@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { api } from './api'
-import { normalizeDetailDate } from './detail'
+import { normalizeDetailDate, sumTopicUsage } from './detail'
 import type { ModuleRecord, ProjectDetail } from './types'
 const props = defineProps<{ detail: ProjectDetail; today: string; mode: 'funding' | 'outcomes' }>()
 const emit = defineEmits<{ changed: []; dirty: [boolean] }>()
@@ -12,9 +12,9 @@ const draft = reactive<Record<string, any>>({}), panel = ref<HTMLElement>(), tri
 const dirty = computed(() => dialog.value && JSON.stringify(draft) !== baseline.value)
 watch(dirty, v => emit('dirty', v), { immediate: true })
 const money = [{ key: 'national', label: '国拨' }, { key: 'self', label: '纯自筹' }, { key: 'matching', label: '国网配套' }]
-const latestFunding = (topicId: string) => latest.value.filter(r => r.kind === 'funding' && r.topicId === topicId && r.date <= props.today).sort((a,b) => b.date.localeCompare(a.date) || b.updatedAt.localeCompare(a.updatedAt))[0]
+const latestFunding = (topicId: string) => latest.value.filter(r => r.kind === 'funding' && r.topicId === topicId && r.date <= props.today).sort((a,b) => b.date.localeCompare(a.date) || b.updatedAt.localeCompare(a.updatedAt) || b.version-a.version)[0]
 const topicFunding = computed(() => topics.value.map(t => ({ topic: t, record: latestFunding(t.id) })))
-const overallFunding = computed(() => latestFunding(''))
+const overallFunding = computed(() => ({ ...latestFunding(''), nationalActual: sumTopicUsage(topicFunding.value.map(t => t.record), 'nationalActual'), selfActual: sumTopicUsage(topicFunding.value.map(t => t.record), 'selfActual'), matchingActual: sumTopicUsage(topicFunding.value.map(t => t.record), 'matchingActual') } as ModuleRecord))
 const moneyText = (r: ModuleRecord | undefined, key: string) => (r as any)?.[key] || '未填写'
 function editFunding(topicId: string) { scope.value=topicId;open('funding',latestFunding(topicId)) }
 const funding = computed(() => scope.value ? latestFunding(scope.value) : overallFunding.value)
@@ -33,7 +33,7 @@ async function open(kind: string, record?: Partial<ModuleRecord>) {
  Object.assign(draft,{ id:'',kind,version:0,topicId:scope.value,name:'',number:'',category:'',requirement:'',progress:'',date:props.today,deadline:'',reference:'',progressPercent:'',nationalBudget:'',selfBudget:'',matchingBudget:'',nationalActual:'',selfActual:'',matchingActual:'', },record)
  if(kind==='outcome' && !record) draft.topicId=''
  if(kind==='funding' && !record) for(const row of fundingRows.value){draft[row.key+'Budget']=row.budget || '';draft[row.key+'Actual']=row.actual || ''}
- if(kind==='funding'){draft.id='';draft.version=0;draft.date=props.today}
+ if(kind==='funding'){draft.id='';draft.version=0;draft.date=props.today;if(!draft.topicId){draft.nationalActual='';draft.selfActual='';draft.matchingActual=''}}
  if(kind==='topic')draft.topicId=''
  baseline.value=JSON.stringify(draft);error.value='';dialog.value=true;await nextTick();panel.value?.focus()
 }
@@ -59,9 +59,9 @@ async function save() {
 
 <template>
  <section class="business-panel">
-  <header class="heading"><div><h2>{{ mode==='funding' ? '本单位资金' : '成果要求与完成进度' }}</h2><p>{{ mode==='funding' ? '单位：万元 · 本单位总体与课题分别维护，累计快照按截至日期读取' : '要求与进度并排查看，支持自由填写完成情况' }}</p></div><button class="primary" @click="mode==='funding' ? open('topic') : open('outcome')">{{ mode==='funding' ? '新增课题' : '新增成果要求' }}</button></header>
+  <header class="heading"><div><h2>{{ mode==='funding' ? '本单位资金' : '成果要求与完成进度' }}</h2><p>{{ mode==='funding' ? '单位：万元 · 本单位累计使用自动汇总各课题最新数据' : '要求与进度并排查看，支持自由填写完成情况' }}</p></div><button class="primary" @click="mode==='funding' ? open('topic') : open('outcome')">{{ mode==='funding' ? '新增课题' : '新增成果要求' }}</button></header>
   <template v-if="mode==='funding'">
-   <div class="funding-overview"><div class="overview-label"><h3>本单位总体资金</h3><button @click="scope='';open('funding',overallFunding)">维护总体资金</button><p>{{ topics.length }} 个课题 · 总体与各课题独立记录</p></div><div class="total-metrics"><div v-for="m in money" :key="m.key"><span>{{ m.label }}</span><strong>{{ moneyText(overallFunding,m.key+'Budget') }}</strong><small>累计使用 {{ moneyText(overallFunding,m.key+'Actual') }} 万元</small></div></div><p v-if="topics.length" class="hint">未知金额留空、确认无金额填 0。总体与课题金额不相加；截至日期分别列明。</p><p v-else class="hint">可维护总体资金，再录入本单位承担的课题。</p></div>
+   <div class="funding-overview"><div class="overview-label"><h3>本单位总体资金</h3><button @click="scope='';open('funding',overallFunding)">维护总体资金要求</button><p>{{ topics.length }} 个课题 · 累计使用按课题自动汇总</p></div><div class="total-metrics"><div v-for="m in money" :key="m.key"><span>{{ m.label }}</span><strong>{{ moneyText(overallFunding,m.key+'Budget') }}</strong><small>累计使用 {{ moneyText(overallFunding,m.key+'Actual') }} 万元</small></div></div><p v-if="topics.length" class="hint">累计使用取各课题截至日期内的最新累计值相加；某类金额有课题未填写时，汇总显示未填写。确认无金额请填 0。</p><p v-else class="hint">录入本单位承担的课题及资金使用后，自动汇总累计使用。</p></div>
    <div class="relationship-label"><span class="relation-line"></span><h3>组成课题</h3><span>{{ topics.length }} 个</span></div>
    <div v-if="!topics.length" class="empty">点击右上方“新增课题”，录入各课题资金后自动形成总体。</div>
    <article v-for="entry in topicFunding" :key="entry.topic.id" class="topic-funding-card"><header class="topic-heading"><div><h3>{{ entry.topic.name }}</h3><small v-if="entry.topic.number">课题编号：{{ entry.topic.number }}</small></div><div class="topic-actions"><button class="text-button" @click="scope=entry.topic.id;open('topic',entry.topic)">编辑课题</button><button @click="editFunding(entry.topic.id)">维护资金与进度</button></div></header><div class="table-scroll"><table class="topic-money-table"><thead><tr><th>资金分类</th><th>要求金额</th><th>累计使用量</th><th>执行率</th></tr></thead><tbody><tr v-for="m in money" :key="m.key"><td>{{ m.label }}</td><td>{{ moneyText(entry.record,m.key+'Budget') }}</td><td>{{ moneyText(entry.record,m.key+'Actual') }}</td><td>{{ Number((entry.record as any)?.[m.key+'Budget'])>0 && (entry.record as any)?.[m.key+'Actual']!=='' && (entry.record as any)?.[m.key+'Actual']!=null ? (Number((entry.record as any)[m.key+'Actual'])/Number((entry.record as any)[m.key+'Budget'])*100).toFixed(2)+'%' : '—' }}</td></tr></tbody></table></div><div class="topic-progress"><span>截至 {{ entry.record?.date || '未填写' }}</span><p>{{ entry.record?.progress || '暂无进展说明' }}</p></div></article>
@@ -77,7 +77,7 @@ async function save() {
  </section>
  <Teleport to="body"><div v-if="dialog" class="business-backdrop" @mousedown.self="close"><section ref="panel" class="business-drawer" role="dialog" aria-modal="true" aria-labelledby="business-title" tabindex="-1" @keydown="trap"><header><h2 id="business-title">{{ draft.kind==='topic' ? (draft.id ? '编辑课题' : '新增课题') : draft.kind==='funding' ? '维护资金与进度' : '维护成果要求与进度' }}</h2><button type="button" aria-label="关闭" @click="close">×</button></header><form @submit.prevent="save"><div class="form-body"><p v-if="error" class="error" role="alert">{{ error }}</p>
   <template v-if="draft.kind==='topic'"><label>课题名称<input v-model="draft.name" required /></label><label>课题编号<input v-model="draft.number" /></label></template>
-  <template v-else-if="draft.kind==='funding'"><p class="hint">{{ topics.find(t=>t.id===draft.topicId)?.name || '本单位总体' }} · 未知金额留空，零金额填写 0</p><label>数据截至日期<input v-model="draft.date" required placeholder="YYYY-MM-DD" /></label><div class="money-row money-labels"><span>资金分类</span><span>要求（万元）</span><span>累计使用（万元）</span></div><div v-for="m in money" :key="m.key" class="money-row"><span>{{ m.label }}</span><input v-model="draft[m.key+'Budget']" inputmode="decimal" :aria-label="m.label+'要求金额'" placeholder="未知" /><input v-model="draft[m.key+'Actual']" inputmode="decimal" :aria-label="m.label+'累计使用量'" placeholder="未知" /></div><label>要求调整依据<input v-model="draft.reference" /></label><label>进展说明<textarea v-model="draft.progress" rows="5" placeholder="填写本课题执行进展、调整原因或数据说明" /></label></template>
+  <template v-else-if="draft.kind==='funding'"><p class="hint">{{ topics.find(t=>t.id===draft.topicId)?.name || '本单位总体' }} · 未知金额留空，零金额填写 0</p><label>数据截至日期<input v-model="draft.date" required placeholder="YYYY-MM-DD" /></label><div class="money-row money-labels"><span>资金分类</span><span>要求（万元）</span><span>{{ draft.topicId ? '累计使用（万元）' : '累计使用' }}</span></div><div v-for="m in money" :key="m.key" class="money-row"><span>{{ m.label }}</span><input v-model="draft[m.key+'Budget']" inputmode="decimal" :aria-label="m.label+'要求金额'" placeholder="未知" /><span v-if="!draft.topicId">按课题自动汇总</span><input v-else v-model="draft[m.key+'Actual']" inputmode="decimal" :aria-label="m.label+'累计使用量'" placeholder="未知" /></div><label>要求调整依据<input v-model="draft.reference" /></label><label>进展说明<textarea v-model="draft.progress" rows="5" placeholder="填写本课题执行进展、调整原因或数据说明" /></label></template>
   <template v-else><label>所属课题<select v-model="draft.topicId" :disabled="!!draft.id" required><option value="">请选择课题</option><option v-for="t in topics" :key="t.id" :value="t.id">{{ t.name }}</option></select></label><label>成果类别<input v-model="draft.category" placeholder="论文、专利、软件、硬件、技术指标等" /></label><label>要求内容<textarea v-model="draft.requirement" rows="5" required placeholder="写清楚具体内容、认定条件或目标指标" /></label><label>完成期限（可选）<input v-model="draft.deadline" placeholder="YYYY-MM-DD" /></label><label>完成进度<textarea v-model="draft.progress" rows="5" placeholder="例如：已完成初稿，正在内部评审；2项已授权，1项已受理" /></label><label>完成百分比（可选）<input v-model="draft.progressPercent" inputmode="numeric" type="number" min="0" max="100" step="1" placeholder="0-100，不填写则显示未量化" /></label><label>进度截至日期<input v-model="draft.date" required placeholder="YYYY-MM-DD" /></label><label>证明材料引用<input v-model="draft.reference" /></label></template>
  </div><footer><span v-if="dirty">尚未保存</span><button type="button" :disabled="busy" @click="close">取消</button><button class="primary" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button></footer></form></section></div></Teleport>
 </template>

@@ -239,6 +239,10 @@ func insertModule(tx *sql.Tx, id string, v ModuleRecord) error {
 	return nil
 }
 func saveModule(tx *sql.Tx, p Project, v ModuleRecord, operator string) (ModuleRecord, error) {
+	if v.Kind == "funding" && v.TopicID == "" {
+		// Overall usage is derived from topics, including for API and import writes.
+		v.NationalActual, v.SelfActual, v.MatchingActual = "", "", ""
+	}
 	if e := validateModuleRecord(v); e != nil {
 		return v, e
 	}
@@ -368,4 +372,43 @@ func currentFunding(all []ModuleRecord, asOf string) []ModuleRecord {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].TopicID < out[j].TopicID })
 	return out
+}
+
+// overallFunding retains the unit's requirements and derives usage from each
+// topic's latest snapshot. Missing amounts remain unknown rather than zero.
+func overallFunding(all []ModuleRecord, asOf string) ModuleRecord {
+	result := ModuleRecord{Kind: "funding"}
+	byTopic := map[string]ModuleRecord{}
+	for _, record := range currentFunding(all, asOf) {
+		if record.TopicID == "" {
+			result = record
+		} else {
+			byTopic[record.TopicID] = record
+		}
+	}
+	topics := []ModuleRecord{}
+	for _, record := range currentModuleRecords(all, asOf) {
+		if record.Kind == "topic" {
+			topics = append(topics, byTopic[record.ID])
+		}
+	}
+	sum := func(amount func(ModuleRecord) string) string {
+		if len(topics) == 0 {
+			return ""
+		}
+		total := decimal.Zero
+		for _, record := range topics {
+			value, err := decimal.NewFromString(amount(record))
+			if err != nil {
+				return ""
+			}
+			total = total.Add(value)
+		}
+		return total.String()
+	}
+	result.NationalActual = sum(func(r ModuleRecord) string { return r.NationalActual })
+	result.SelfActual = sum(func(r ModuleRecord) string { return r.SelfActual })
+	result.MatchingActual = sum(func(r ModuleRecord) string { return r.MatchingActual })
+	result.Date = asOf
+	return result
 }

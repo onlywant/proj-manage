@@ -101,3 +101,17 @@ test('detail, update and export use only stable project identity', async () => {
  assert.equal(requests[2].body.projectName,'改名')
  assert.equal(new URL(requests[0].path,'http://localhost').searchParams.has('successDate'),false)
 })
+
+test('ledger download submits selected IDs in order and uses the server filename', async () => {
+ let sent, path
+ const filename = '项目台账_20261029_090000.xlsx'
+ globalThis.fetch = async (url, init) => {
+  path = url; sent = JSON.parse(init.body)
+  return new Response('ledger-workbook', { headers: { 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}` } })
+ }
+ const result = await api.exportLedger(['selected-b', 'selected-a'])
+ assert.equal(path, '/api/projects/export')
+ assert.deepEqual(sent, { projectIds: ['selected-b', 'selected-a'], ledger: true })
+ assert.equal(result.filename, filename)
+ assert.equal(await result.blob.text(), 'ledger-workbook')
+})

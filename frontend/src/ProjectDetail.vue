@@ -10,9 +10,9 @@ import type { DictionaryData, Project, ProjectDetail } from './types'
 
 const props = defineProps<{ detail: ProjectDetail; today: string; dictionaries: DictionaryData; isAdmin: boolean }>()
 const emit = defineEmits<{ changed: [project: Project]; back: []; dirty: [value: boolean]; deleted: [] }>()
-type Tab = 'overview' | 'basic' | 'time' | 'funding' | 'outcomes' | 'issues'
+type Tab = 'overview' | 'basic' | 'time' | 'funding' | 'outcomes' | 'issues' | 'audit'
 type Drawer = 'audit' | 'timeHistory'
-const tabs: { key: Tab; label: string }[] = [{ key: 'overview', label: '项目总览' }, { key: 'basic', label: '基本信息' }, { key: 'time', label: '时间信息' }, { key: 'funding', label: '资金信息' }, { key: 'outcomes', label: '成果信息' }, { key: 'issues', label: '问题信息' }]
+const tabs: { key: Tab; label: string }[] = [{ key: 'overview', label: '项目总览' }, { key: 'basic', label: '基本信息' }, { key: 'time', label: '时间信息' }, { key: 'funding', label: '资金信息' }, { key: 'outcomes', label: '成果信息' }, { key: 'issues', label: '问题信息' }, { key: 'audit', label: '变更记录' }]
 const project = computed(() => props.detail.project)
 const memoryKey = computed(() => 'project-detail-tab:' + (project.value.id || project.value.projectName))
 const remembered = sessionStorage.getItem(memoryKey.value) as Tab
@@ -148,7 +148,7 @@ defineExpose({ allowLeave, discard })
   <main class="project-workspace">
     <header class="workspace-head">
       <div class="workspace-breadcrumb"><button @click="back">← 返回台账</button><span>项目详情</span></div>
-      <div class="workspace-title-row"><div class="workspace-identity"><p class="workspace-status">{{ project.projectStatus || '状态未设置' }}<span v-if="project.projectType">{{ project.projectType }}</span></p><h1>{{ project.projectName }}</h1><p class="workspace-owner"><span>公司内牵头部门 <strong>{{ project.responsibleDepartment || '未填写' }}</strong></span><span>公司内项目负责人 <strong>{{ project.projectManager || '未填写' }}</strong></span></p></div><div class="workspace-actions"><label class="checkbox"><input v-model="includeHistory" type="checkbox">包含历史</label><button :disabled="busy" @click="exportProject(false)">导出资料</button><button :disabled="busy" @click="exportProject(true)">收集模板</button><button @click="openDrawer('audit')">项目记录</button></div></div>
+      <div class="workspace-title-row"><div class="workspace-identity"><p class="workspace-status">{{ project.projectStatus || '状态未设置' }}<span v-if="project.projectType">{{ project.projectType }}</span></p><h1>{{ project.projectName }}</h1><p class="workspace-owner"><span>公司内牵头部门 <strong>{{ project.responsibleDepartment || '未填写' }}</strong></span><span>公司内项目负责人 <strong>{{ project.projectManager || '未填写' }}</strong></span></p></div><div class="workspace-actions"><label class="checkbox"><input v-model="includeHistory" type="checkbox">包含历史</label><button :disabled="busy" @click="exportProject(false)">导出资料</button><button :disabled="busy" @click="exportProject(true)">收集模板</button><button @click="switchTab('audit')">变更记录</button></div></div>
     </header>
     <nav class="workspace-tabs" aria-label="项目信息模块"><button v-for="item in tabs" :key="item.key" :class="{ active: tab === item.key }" :aria-current="tab === item.key ? 'page' : undefined" @click="switchTab(item.key)">{{ item.label }}</button></nav>
     <div class="workspace-body">
@@ -164,6 +164,7 @@ defineExpose({ allowLeave, discard })
       </section>
       <section v-else-if="tab === 'time'" class="workspace-surface"><form @submit.prevent="saveDates"><div class="module-heading"><div><h2>时间信息</h2><p>直接填写日期，支持 2026-10-12、2026/10/12 或 20261012</p></div><button type="button" @click="openDrawer('timeHistory')">查看历史</button></div><div class="date-grid"><div v-for="field in detailDates" :key="field.key" class="date-field"><label :for="'date-' + field.key">{{ field.label }}</label><div class="date-input"><input :id="'date-' + field.key" v-model="dates[field.key]" type="text" inputmode="numeric" :disabled="field.unsupported" :placeholder="field.unsupported ? '尚未接入延期记录' : 'YYYY-MM-DD'" :aria-invalid="!!dateErrors[field.key]" :aria-describedby="dateErrors[field.key] ? 'error-' + field.key : undefined" @blur="validateDate(field.key)" /><label v-if="!field.unsupported" class="calendar-helper">日历<input type="date" :value="normalizeDetailDate(dates[field.key]) || ''" :max="field.planned ? undefined : today" :aria-label="field.label + '日历选择'" @change="dates[field.key] = ($event.target as HTMLInputElement).value; validateDate(field.key)" /></label><button v-if="dates[field.key] && !field.unsupported" type="button" :aria-label="'清空' + field.label" @click="dates[field.key] = ''; delete dateErrors[field.key]">清空</button></div><p v-if="dateErrors[field.key]" :id="'error-' + field.key" class="field-error">{{ dateErrors[field.key] }}</p></div></div><footer class="inline-save"><span>{{ timeDirty ? '有未保存的时间修改' : '未知日期可留空' }}</span><div class="module-actions"><button type="button" :disabled="busy || !timeDirty" @click="cancelDates">取消修改</button><button class="primary" :disabled="busy || !timeDirty">{{ busy ? '保存中…' : '保存时间信息' }}</button></div></footer></form></section>
       <DetailFundingOutcomes v-else-if="tab === 'funding' || tab === 'outcomes'" :key="tab" :detail="detail" :today="today" :mode="tab" @changed="emit('changed', project)" @dirty="moduleDirty = $event" />
+      <section v-else-if="tab === 'audit'" class="workspace-surface audit-surface"><AuditPanel :project-id="project.id!" /></section>
       <ActivityPanel v-else :detail="detail" :today="today" issues-only @changed="emit('changed', project)" @dirty="moduleDirty = $event" @busy="moduleBusy = $event" @node="showNode" />
     </div>
     <Teleport to="body"><div v-if="drawer" class="workspace-backdrop" @mousedown.self="closeDrawer"><section ref="drawerElement" class="workspace-drawer" role="dialog" aria-modal="true" aria-labelledby="workspace-drawer-title" tabindex="-1" @keydown="trapFocus"><header><h2 id="workspace-drawer-title">{{ drawerTitle }}</h2><button @click="closeDrawer" aria-label="关闭侧栏">×</button></header><AuditPanel :project-id="project.id!" :dates-only="drawer === 'timeHistory'"/><footer><button @click="closeDrawer">关闭</button></footer></section></div></Teleport>
@@ -171,6 +172,7 @@ defineExpose({ allowLeave, discard })
 </template>
 
 <style scoped>
+.audit-surface{padding:24px 28px}
 .project-workspace{--detail-blue:#446b99;--detail-border:#e1e6ed;--detail-muted:#778392;color:#263344;max-width:1480px;margin:0 auto;padding:24px clamp(18px,3vw,48px) 48px}
 .project-workspace button,.workspace-drawer button{border:1px solid #d8dfe8;border-radius:5px;background:#fff;padding:8px 14px;white-space:nowrap;min-height:36px}
 .project-workspace .primary,.workspace-drawer .primary{background:#446b99!important;border-color:#446b99!important;color:#fff!important}
