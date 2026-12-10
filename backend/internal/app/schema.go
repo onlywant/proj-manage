@@ -137,6 +137,10 @@ func (s *Server) init() error {
 	if e = installWorkflowSchema(tx); e != nil {
 		return e
 	}
+	// Install this additive change without entering the version-based rebuild.
+	if e = installApprovalRecordsSchema(tx); e != nil {
+		return e
+	}
 	if e = seedSystemData(tx); e != nil {
 		return e
 	}

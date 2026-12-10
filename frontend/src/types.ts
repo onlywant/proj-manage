@@ -25,3 +25,19 @@ export interface ProjectListResult { items: ProjectSummary[]; total: number; pag
 export interface DictionaryData { importRoles?: string[]; deletePolicy?: string; projectStatuses?: string[]; outcomeCategories?: string[] }
 export interface AuditEntry { id: number; recordKey: string; objectType: string; action: string; operator: string; operatorName: string; operatedAt: string; changes: Array<{ field: string; before: string; after: string }> }
 export interface ImportRow { sourceSheet?: string; sheet: string; row: number; project: Record<string, unknown>; fields: Record<string,string>; record?: ModuleRecord; errors: string[]; warnings: string[]; exists: boolean }
+export const approvalPlatforms = ['芯+', '业务协同平台', '经法'] as const
+
+export interface ApprovalFields {
+  approvalDate: string
+  platform: typeof approvalPlatforms[number]
+  approvalNumber: string
+  subject: string
+  submitter: string
+}
+
+export interface ApprovalRecord extends ApprovalFields {
+  id: number
+  nodeId: number | null
+  nodeName: string
+  version: number
+}

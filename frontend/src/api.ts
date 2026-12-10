@@ -1,4 +1,5 @@
 import type { User, Project, ProjectSummary, ProjectDetail, ProjectPlan, PlanNode, PlanAction, ProjectFilters, ProjectListResult, DictionaryData, ModuleRecord, ProjectActivity, ProgressRecord, ProjectIssue, ImportRow, AuditEntry } from './types'
+import type { ApprovalFields, ApprovalRecord } from './types'
 export class ApiError extends Error {
   constructor(message: string, public status: number, public code?: string, public details?: unknown) { super(message) }
 }
@@ -57,6 +58,9 @@ export const api = {
   cancelPlanNode: (id: number, value: { version: number; reason: string }) => request<ProjectPlan>('/api/project/plan/nodes/' + id, { method: 'DELETE', body: JSON.stringify(value) }),
   createPlanAction: (nodeId: number, value: Partial<PlanAction>) => request<PlanAction>('/api/project/plan/nodes/' + nodeId + '/actions', { method: 'POST', body: JSON.stringify(value) }),
   updatePlanAction: (id: number, value: Partial<PlanAction>) => request<PlanAction>('/api/project/plan/actions/' + id, { method: 'PUT', body: JSON.stringify(value) }),
+  approvalRecords: (projectId: string) => request<ApprovalRecord[]>('/api/project/plan/approvals?' + query({ projectId })),
+  createApprovalRecord: (value: ApprovalFields & { projectId: string; nodeId: number }) => request<ApprovalRecord>('/api/project/plan/approvals', { method: 'POST', body: JSON.stringify(value) }),
+  updateApprovalRecord: (id: number, value: ApprovalFields & { projectId: string; nodeId: number; version: number }) => request<ApprovalRecord>('/api/project/plan/approvals/' + id, { method: 'PUT', body: JSON.stringify(value) }),
   configureWorkflowFollowups: (value: { projectId: string; version: number; months: number; start: string }) => request<ProjectPlan>('/api/project/plan/followups', { method: 'PUT', body: JSON.stringify(value) }),
   updateWorkflowFollowup: (id: number, value: { version: number; status: string; actualDate: string; result: string }) => request<ProjectPlan>('/api/project/plan/followups/' + id, { method: 'PUT', body: JSON.stringify(value) }),
 }

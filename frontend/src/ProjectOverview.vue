@@ -4,13 +4,14 @@ import { api, ApiError } from './api'
 import ActivityPanel from './ActivityPanel.vue'
 import WorkflowFollowups from './WorkflowFollowups.vue'
 import { orderTimelineNodes, timelineConnectionStates } from './timeline'
+import { approvalPlatforms, type ApprovalFields, type ApprovalRecord } from './types'
 import type { PlanAction, PlanNode, PlanNodeStatus, ProjectActivity, ProjectDetail, ProjectPlan, WorkflowStartStage } from './types'
 
 const props = defineProps<{ detail: ProjectDetail; today: string; initialNodeId?: number | null }>()
 const emit = defineEmits<{ changed: []; dirty: [value: boolean]; busy: [value: boolean] }>()
 const activity = ref<ProjectActivity>({ records: [], issues: [] })
 const selectedId = ref<number | null>(props.initialNodeId || null)
-const detailView = ref<'progress' | 'actions' | 'issues'>('actions')
+const detailView = ref<'progress' | 'actions' | 'issues' | 'approvals'>('actions')
 const followupPanel = ref<InstanceType<typeof WorkflowFollowups> | null>(null)
 const activityPanel = ref<InstanceType<typeof ActivityPanel> | null>(null)
 const mapElement = ref<HTMLElement | null>(null), mapWidth = ref(900)
@@ -94,23 +95,32 @@ const draft = reactive({ phase: '', name: '', plannedEndDate: '', description: '
 const resultDraft = reactive({ status: '已完成' as PlanNodeStatus, actualEndDate: '', completionResult: '', completionEvidence: '', blockedReason: '', cancelledReason: '', applicationResult: '', executionChoice: '待确认' })
 const actionDraft = reactive({ name: '', plannedEndDate: '', actualEndDate: '', status: '未完成', result: '', nextPlan: '', reference: '' })
 const editingAction = ref<PlanAction | null>(null)
+const approvals = ref<ApprovalRecord[]>([])
+const approvalsLoading = ref(false), approvalsError = ref('')
+const nodeApprovals = computed(() => approvals.value.filter(record => record.nodeId === selectedNode.value?.id))
+const unlinkedApprovals = computed(() => approvals.value.filter(record => record.nodeId === null))
+const approvalEditor = ref<{ projectId: string; node: PlanNode; record?: ApprovalRecord } | null>(null)
+const approvalDraft = reactive<Omit<ApprovalFields, 'platform'> & { platform: ApprovalFields['platform'] | '' }>({
+  approvalDate: '', platform: '', approvalNumber: '', subject: '', submitter: '',
+})
 const editorBaseline = ref(''), activityDirty = ref(false), activityBusy = ref(false), followupDirty = ref(false), followupBusy = ref(false)
-const editorOpen = computed(() => initializationEditor.value || planEditor.value || !!actionEditor.value)
-const editorState = computed(() => JSON.stringify(initializationEditor.value ? initialization : planEditor.value ? { draft, resultDraft } : actionEditor.value ? { actionDraft } : {}))
+const editorOpen = computed(() => initializationEditor.value || planEditor.value || !!actionEditor.value || !!approvalEditor.value)
+const editorState = computed(() => JSON.stringify(initializationEditor.value ? initialization : planEditor.value ? { draft, resultDraft } : actionEditor.value ? { actionDraft } : approvalEditor.value ? approvalDraft : {}))
 const editorDirty = computed(() => editorOpen.value && editorState.value !== editorBaseline.value)
 watch(() => editorDirty.value || activityDirty.value || followupDirty.value, value => emit('dirty', value))
 watch(() => busy.value || activityBusy.value || followupBusy.value, value => emit('busy', value))
 function captureBaseline() { editorBaseline.value = editorState.value }
-function closeManagement(kind: 'node' | 'action' | 'initialization') {
+function closeManagement(kind: 'node' | 'action' | 'initialization' | 'approval') {
   if (busy.value || (editorDirty.value && !window.confirm('有未保存的修改，确定放弃吗？'))) return
   if (kind === 'node') planEditor.value = false
   if (kind === 'action') actionEditor.value = null
   if (kind === 'initialization') initializationEditor.value = false
+  if (kind === 'approval') approvalEditor.value = null
   error.value = ''
 }
 function managementKeyboard(event: KeyboardEvent) {
   if (!editorOpen.value) return
-  if (event.key === 'Escape') { event.preventDefault(); closeManagement(initializationEditor.value ? 'initialization' : planEditor.value ? 'node' : 'action'); return }
+  if (event.key === 'Escape') { event.preventDefault(); closeManagement(initializationEditor.value ? 'initialization' : planEditor.value ? 'node' : approvalEditor.value ? 'approval' : 'action'); return }
   if (event.key !== 'Tab') return
   const dialog = document.querySelector<HTMLElement>('.overview-dialog')
   const controls = Array.from(dialog?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled)') || [])
@@ -144,6 +154,62 @@ watch(() => selectedNode.value?.id, () => { detailView.value = 'actions' })
 const completedCount = computed(() => mainNodes.value.filter(n => ['已完成', '已取消', '已跳过'].includes(n.status)).length)
 const statusClass = (status: string) => ({ '已完成': 'done', '进行中': 'active', '已阻塞': 'blocked', '已取消': 'cancelled', '已跳过': 'cancelled' }[status] || 'pending')
 const dateLabel = (value?: string) => value ? value.slice(0, 10) : '未设置'
+
+async function loadApprovals() {
+  const projectId = project.value.id
+  if (!projectId) return
+  approvalsLoading.value = true
+  approvalsError.value = ''
+  try {
+    const records = await api.approvalRecords(projectId)
+    if (project.value.id === projectId) approvals.value = records
+  } catch (e) {
+    if (project.value.id === projectId) approvalsError.value = e instanceof ApiError ? e.message : '审批记录加载失败'
+  } finally {
+    if (project.value.id === projectId) approvalsLoading.value = false
+  }
+}
+watch(() => project.value.id, () => {
+  approvals.value = []
+  void loadApprovals()
+}, { immediate: true })
+
+function openApproval(node: PlanNode, record?: ApprovalRecord) {
+  const projectId = project.value.id
+  if (!projectId) return
+  approvalEditor.value = { projectId, node, record }
+  approvalDraft.approvalDate = record?.approvalDate ?? props.today
+  approvalDraft.platform = record?.platform ?? ''
+  approvalDraft.approvalNumber = record?.approvalNumber ?? ''
+  approvalDraft.subject = record?.subject ?? ''
+  approvalDraft.submitter = record?.submitter ?? ''
+  error.value = ''
+  captureBaseline()
+}
+
+async function saveApproval() {
+  const editor = approvalEditor.value
+  const platform = approvalDraft.platform
+  if (!editor || !platform || busy.value) return
+  const value = { ...approvalDraft, platform, projectId: editor.projectId, nodeId: editor.node.id }
+  busy.value = true
+  error.value = ''
+  try {
+    const saved = editor.record
+      ? await api.updateApprovalRecord(editor.record.id, { ...value, version: editor.record.version })
+      : await api.createApprovalRecord(value)
+    if (project.value.id === editor.projectId) {
+      approvals.value = [...approvals.value.filter(record => record.id !== saved.id), saved]
+        .sort((a, b) => b.approvalDate.localeCompare(a.approvalDate) || b.id - a.id)
+    }
+    approvalEditor.value = null
+    flash('审批记录已保存')
+  } catch (e) {
+    error.value = e instanceof ApiError ? e.message : '审批记录保存失败'
+  } finally {
+    busy.value = false
+  }
+}
 
 async function load() {
   if (!project.value.id) return
@@ -234,9 +300,34 @@ onMounted(load)
           <div class="detail-dates"><div><span>实际开始</span><strong>{{ dateLabel(selectedNode.actualStartDate) }}</strong></div><div><span>计划完成</span><strong>{{ dateLabel(selectedNode.plannedEndDate) }}</strong></div><div><span>实际完成</span><strong>{{ dateLabel(selectedNode.actualEndDate) }}</strong></div></div>
         <p v-if="selectedNode.eventReason" class="node-result"><b>事件原因</b>{{ selectedNode.eventReason }}</p><p v-if="selectedNode.completionResult" class="node-result"><b>节点结果</b>{{ selectedNode.completionResult }}</p><p v-if="selectedNode.completionEvidence" class="node-result"><b>完成依据</b>{{ selectedNode.completionEvidence }}</p><p v-if="selectedNode.status === '已阻塞' && selectedNode.blockedReason" class="node-result blocked-text"><b>阻塞原因</b>{{ selectedNode.blockedReason }}</p><p v-if="['已取消', '已跳过'].includes(selectedNode.status) && selectedNode.cancelledReason" class="node-result"><b>{{ selectedNode.status === '已跳过' ? '跳过原因' : '取消原因' }}</b>{{ selectedNode.cancelledReason }}</p>
         </div>
-        <nav class="node-detail-tabs" aria-label="节点详情内容"><button :class="{ active: detailView === 'actions' }" :aria-pressed="detailView === 'actions'" @click="detailView = 'actions'">计划动作 <span>{{ selectedNode.actions?.length || 0 }}</span></button><button :class="{ active: detailView === 'progress' }" :aria-pressed="detailView === 'progress'" @click="detailView = 'progress'">推进记录 <span>{{ selectedRecords.length }}</span></button><button :class="{ active: detailView === 'issues' }" :aria-pressed="detailView === 'issues'" @click="detailView = 'issues'">关联问题 <span :class="{ 'unresolved-count': selectedIssues.some(i => i.status !== '已解决') }">{{ selectedIssues.length }}</span></button></nav>
+        <nav class="node-detail-tabs" aria-label="节点详情内容"><button :class="{ active: detailView === 'actions' }" :aria-pressed="detailView === 'actions'" @click="detailView = 'actions'">计划动作 <span>{{ selectedNode.actions?.length || 0 }}</span></button><button :class="{ active: detailView === 'progress' }" :aria-pressed="detailView === 'progress'" @click="detailView = 'progress'">推进记录 <span>{{ selectedRecords.length }}</span></button><button :class="{ active: detailView === 'issues' }" :aria-pressed="detailView === 'issues'" @click="detailView = 'issues'">关联问题 <span :class="{ 'unresolved-count': selectedIssues.some(i => i.status !== '已解决') }">{{ selectedIssues.length }}</span></button>
+          <button :class="{ active: detailView === 'approvals' }" :aria-pressed="detailView === 'approvals'" @click="detailView = 'approvals'">审批记录 <span v-if="!approvalsLoading && !approvalsError">{{ nodeApprovals.length }}</span></button>
+        </nav>
         <section v-show="detailView === 'actions'" class="planned-actions"><header><span class="section-hint">完成标准工作，可补充特殊计划</span><button class="text-button" @click="openAction(selectedNode)">＋ 补充特殊计划</button></header><p v-if="!selectedNode.actions?.length" class="muted">需要提前安排的工作，可以添加计划动作。</p><div v-for="action in selectedNode.actions" :key="action.id" class="plan-action-row"><span class="action-state" :class="{ done: action.status === '已完成', cancelled: ['已取消', '已跳过'].includes(action.status) }" /><div><strong>{{ action.name }} <small v-if="action.standard">标准计划</small><small>{{ action.status }}</small></strong><p>计划 {{ dateLabel(action.plannedEndDate) }}<template v-if="action.actualEndDate"> · 实际完成 {{ dateLabel(action.actualEndDate) }}</template></p><p v-if="action.result">结果：{{ action.result }}</p><p v-if="action.nextPlan">下一步：{{ action.nextPlan }}</p><p v-if="action.reference">依据：{{ action.reference }}</p></div><button class="text-button" @click="openAction(selectedNode, action)">更新</button></div></section>
-        <div v-show="detailView !== 'actions'"><ActivityPanel ref="activityPanel" embedded :view="detailView === 'issues' ? 'issues' : 'progress'" :detail="detail" :today="today" :node-id="selectedNode.id" @loaded="activity = $event" @changed="emit('changed')" @dirty="activityDirty = $event" @busy="activityBusy = $event" @node="selectNode" /></div>
+        <div v-show="detailView === 'progress' || detailView === 'issues'"><ActivityPanel ref="activityPanel" embedded :view="detailView === 'issues' ? 'issues' : 'progress'" :detail="detail" :today="today" :node-id="selectedNode.id" @loaded="activity = $event" @changed="emit('changed')" @dirty="activityDirty = $event" @busy="activityBusy = $event" @node="selectNode" /></div>
+        <section v-if="detailView === 'approvals'" class="planned-actions" aria-label="审批记录">
+          <p v-if="approvalsLoading" class="muted" role="status">正在加载审批记录…</p>
+          <template v-else-if="approvalsError">
+            <p class="overview-error" role="alert">{{ approvalsError }}</p>
+            <button class="text-button" @click="loadApprovals">重新加载</button>
+          </template>
+          <template v-else>
+            <header class="approval-toolbar"><button class="text-button" @click="openApproval(selectedNode)">＋ 新增审批记录</button></header>
+            <p v-if="!nodeApprovals.length" class="muted">该节点暂无审批记录。</p>
+            <template v-for="group in [{ label: '', records: nodeApprovals }, { label: '本项目待关联的审批记录', records: unlinkedApprovals }]" :key="group.label">
+              <h4 v-if="group.label && group.records.length">{{ group.label }}</h4>
+              <div v-for="record in group.records" :key="record.id" class="plan-action-row approval-row">
+                <div>
+                  <strong>{{ record.subject }}</strong>
+                  <p>{{ record.approvalDate }} · {{ record.platform }} · {{ record.approvalNumber }}</p>
+                  <p>提流程部门及人员：{{ record.submitter }}</p>
+                  <p v-if="record.nodeId === null">原节点：{{ record.nodeName }}</p>
+                </div>
+                <button class="text-button" @click="openApproval(selectedNode, record)">{{ record.nodeId === null ? '关联到当前节点' : '编辑' }}</button>
+              </div>
+            </template>
+          </template>
+        </section>
       </article>
     </template>
     <ActivityPanel v-if="!safeNodes.length" :detail="detail" :today="today" @loaded="activity = $event" @changed="emit('changed')" @dirty="activityDirty = $event" @busy="activityBusy = $event" />
@@ -282,6 +373,32 @@ onMounted(load)
   </div><footer><button type="button" class="secondary" @click="closeManagement('node')">取消</button><button class="primary" :disabled="busy">{{ busy ? '保存中…' : '保存节点' }}</button></footer></form></div>
   <div v-if="actionEditor" class="overview-modal" @mousedown.self="closeManagement('action')"><form class="overview-dialog" role="dialog" aria-modal="true" @submit.prevent="saveAction"><header><div><h3>{{ editingAction ? '更新计划动作' : '新增计划动作' }}</h3><p class="dialog-context">{{ actionEditor.name }}</p></div><button type="button" class="icon-close" @click="closeManagement('action')">×</button></header><div class="dialog-body"><p v-if="error" class="overview-error" role="alert">{{ error }}</p><label>动作名称<input v-model="actionDraft.name" :readonly="!!editingAction?.standard" required placeholder="例如：跟踪审查结果" /></label><label>计划完成日期<input v-model="actionDraft.plannedEndDate" type="date" :required="!editingAction?.standard" /></label><label>实际完成日期<input v-model="actionDraft.actualEndDate" type="date" /></label><label>计划状态<select aria-label="计划状态" v-model="actionDraft.status"><option>未完成</option><option>进行中</option><option>已完成</option><option v-if="plan.workflow">已跳过</option><option v-else>已取消</option></select></label><label>{{ actionDraft.status === '已跳过' ? '跳过原因' : '计划结果' }}<textarea v-model="actionDraft.result" :required="actionDraft.status === '已跳过'" rows="3" placeholder="记录动作带来的结果" /></label><label>下一步计划<textarea v-model="actionDraft.nextPlan" rows="2" /></label><label>依据或引用<input v-model="actionDraft.reference" placeholder="通知、编号或文件名称" /></label></div><footer><button type="button" class="secondary" @click="closeManagement('action')">取消</button><button class="primary" :disabled="busy">保存计划动作</button></footer></form></div>
 
+  <div v-if="approvalEditor" class="overview-modal" @mousedown.self="closeManagement('approval')">
+    <form class="overview-dialog" role="dialog" aria-modal="true" aria-labelledby="approval-title" @submit.prevent="saveApproval">
+      <header>
+        <div>
+          <h3 id="approval-title">{{ !approvalEditor.record ? '新增审批记录' : approvalEditor.record.nodeId === null ? '关联审批记录' : '编辑审批记录' }}</h3>
+          <p class="dialog-context">{{ approvalEditor.node.name }}</p>
+        </div>
+        <button type="button" class="icon-close" aria-label="关闭" @click="closeManagement('approval')">×</button>
+      </header>
+      <div class="dialog-body">
+        <p v-if="error" class="overview-error" role="alert">{{ error }}</p>
+        <label>审批时间<input v-model="approvalDraft.approvalDate" type="date" required /></label>
+        <label>审批平台<select v-model="approvalDraft.platform" required>
+          <option value="" disabled>请选择审批平台</option>
+          <option v-for="platform in approvalPlatforms" :key="platform">{{ platform }}</option>
+        </select></label>
+        <label>审批单号<input v-model.trim="approvalDraft.approvalNumber" required /></label>
+        <label>审批事项<input v-model.trim="approvalDraft.subject" required /></label>
+        <label>提流程部门及人员<input v-model.trim="approvalDraft.submitter" required /></label>
+      </div>
+      <footer>
+        <button type="button" class="secondary" @click="closeManagement('approval')">取消</button>
+        <button class="primary" :disabled="busy">保存</button>
+      </footer>
+    </form>
+  </div>
 </template>
 
 <style scoped>
@@ -303,4 +420,15 @@ onMounted(load)
 .workflow-summary{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:16px 18px;margin-bottom:18px;border:1px solid #e1e6ed;border-radius:6px;background:#f8fafc}.workflow-summary strong{font-size:17px;color:#263344}.workflow-summary p{margin:8px 0 0;font-size:13px;color:#778392;line-height:1.7}.dialog-body input[readonly]{background:#f0f3f7;color:#778392}@media(max-width:640px){.workflow-summary{align-items:flex-start;flex-direction:column}}
 .overview-panel .detail-controls .node-control{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:8px 13px;border:1px solid #bdcde0;border-radius:6px;background:#fff;color:#446b99;font:inherit;font-size:14px;font-weight:500;line-height:1.3;white-space:nowrap;box-shadow:none;cursor:pointer}.overview-panel .detail-controls .node-control:hover:not(:disabled){background:#e8eff8;border-color:#8ba7c7}.overview-panel .detail-controls .node-control:focus-visible{outline:2px solid #446b99;outline-offset:2px}.overview-panel .detail-controls .node-control:disabled{opacity:.5;cursor:default}
 @media(max-width:640px){.map-heading{flex-direction:column;align-items:flex-start}.map-legend{max-width:100%}.planned-actions>header{flex-wrap:wrap;row-gap:10px}}
+.node-detail-tabs { overflow-x: auto; }
+.node-detail-tabs button { flex-shrink: 0; white-space: nowrap; }
+@media (max-width: 640px) {
+  .node-detail-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; padding: 0 8px; }
+  .node-detail-tabs button { display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 13px; }
+  .node-detail-tabs span { margin-left: 0; }
+}
+.approval-toolbar { display: flex; justify-content: flex-end; }
+.approval-row { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
+.approval-row > div { min-width: 0; overflow-wrap: anywhere; }
+.approval-row > button { flex-shrink: 0; }
 </style>
