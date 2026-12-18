@@ -2,6 +2,7 @@ package app
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -9,7 +10,7 @@ import (
 )
 
 // Existing imports, including projects with maintained plans, get one explicit reset.
-// The marker survives restarts so confirmed projects are never initialized twice.
+// The marker survives restarts to prevent automatic replacement of confirmed plans.
 func (s *Server) installWorkflowInitializationSchema() error {
 	return installWorkflowInitializationSchema(s.db)
 }
@@ -46,6 +47,7 @@ type workflowInitializationInput struct {
 	Evidence            string `json:"evidence"`
 	Version             int64  `json:"version"`
 	ConfirmReset        bool   `json:"confirmReset"`
+	Reinitialize        bool   `json:"reinitialize,omitempty"`
 }
 
 type historicalWorkflowDefinition struct {
@@ -128,6 +130,77 @@ func historicalWorkflowStart(in workflowInitializationInput) (historicalWorkflow
 	return d, nil
 }
 
+func deletePlanPreservingActivity(tx *sql.Tx, projectID string) error {
+	// Progress links are cleared by ON DELETE SET NULL. Issues store their link in JSON.
+	if _, err := tx.Exec(`UPDATE project_issues SET payload=json_set(payload,'$.nodeId',NULL) WHERE project_id=? AND json_extract(payload,'$.nodeId') IN (SELECT n.id FROM plan_nodes n JOIN project_plans p ON p.id=n.plan_id WHERE p.project_id=?)`, projectID, projectID); err != nil {
+		return err
+	}
+	_, err := tx.Exec("DELETE FROM project_plans WHERE project_id=?", projectID)
+	return err
+}
+
+// Restore only dates changed by the preceding manual initialization. The
+// existing before/after audit also covers projects initialized before resets.
+func restoreInitializationDates(tx *sql.Tx, p Project, operator, now string) error {
+	var beforeJSON, afterJSON string
+	err := tx.QueryRow(`WITH last_init AS (
+		SELECT id, action, operator, after_json FROM audit_logs
+		WHERE project_id=? AND object_type='project_plan'
+		AND action IN ('initialize_standard','reinitialize_standard','auto_initialize_accepted')
+		ORDER BY id DESC LIMIT 1
+	)
+	SELECT a.before_json, a.after_json FROM last_init i
+	JOIN audit_logs a ON a.project_id=? AND a.id<i.id AND a.operator=i.operator
+	JOIN project_plans pl ON pl.project_id=a.project_id
+	WHERE i.action<>'auto_initialize_accepted' AND json_extract(i.after_json,'$.actualDate')<>''
+	AND a.object_type='project' AND a.action='sync_standard_node'
+	AND json_extract(a.before_json,'$.version')=json_extract(i.after_json,'$.version')
+	AND json_extract(a.after_json,'$.updatedAt')=pl.created_at
+	ORDER BY a.id DESC LIMIT 1`, p.ID, p.ID).Scan(&beforeJSON, &afterJSON)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var before, after Project
+	if err = json.Unmarshal([]byte(beforeJSON), &before); err != nil {
+		return err
+	}
+	if err = json.Unmarshal([]byte(afterJSON), &after); err != nil {
+		return err
+	}
+	next := p
+	for _, date := range []struct {
+		current       *string
+		before, after string
+	}{
+		{&next.ReportingDate, before.ReportingDate, after.ReportingDate},
+		{&next.DecisionDate, before.DecisionDate, after.DecisionDate},
+		{&next.ApplicationDate, before.ApplicationDate, after.ApplicationDate},
+		{&next.SuccessDate, before.SuccessDate, after.SuccessDate},
+		{&next.ConfidentialityDate, before.ConfidentialityDate, after.ConfidentialityDate},
+		{&next.EstablishmentDate, before.EstablishmentDate, after.EstablishmentDate},
+		{&next.ActualMidtermDate, before.ActualMidtermDate, after.ActualMidtermDate},
+		{&next.PlannedMidtermDate, before.PlannedMidtermDate, after.PlannedMidtermDate},
+		{&next.ActualEndDate, before.ActualEndDate, after.ActualEndDate},
+		{&next.PlannedEndDate, before.PlannedEndDate, after.PlannedEndDate},
+		{&next.AcceptanceDate, before.AcceptanceDate, after.AcceptanceDate},
+	} {
+		if date.before != date.after && *date.current == date.after {
+			*date.current = date.before
+		}
+	}
+	if jsonString(p) == jsonString(next) {
+		return nil
+	}
+	next.UpdatedBy, next.UpdatedAt, next.Version = operator, now, p.Version+1
+	if _, err = updateProjectRecord(tx, next, p.Version); err != nil {
+		return err
+	}
+	return insertAudit(tx, p.ProjectName, "project", p.ID, "restore_initialization_dates", operator, p, next)
+}
+
 func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Request) {
 	var in workflowInitializationInput
 	if decode(r, &in) != nil || in.ProjectID == "" {
@@ -135,6 +208,10 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	u, _ := s.auth(r)
+	if in.Reinitialize && u.Role != "admin" {
+		fail(w, http.StatusForbidden, "forbidden", "只有管理员可以重新初始化项目节点", nil)
+		return
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		internal(w, err)
@@ -160,15 +237,26 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 		internal(w, err)
 		return
 	}
-	if exists && !pending {
+	if in.Reinitialize {
+		var standard bool
+		err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM standard_workflows f JOIN project_plans pl ON pl.id=f.plan_id WHERE pl.project_id=?)`, p.ID).Scan(&standard)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		if !standard || pending {
+			conflict(w, "项目尚未初始化，请先初始化项目节点")
+			return
+		}
+	} else if exists && !pending {
 		conflict(w, "项目已初始化，不能重复生成流程")
 		return
 	}
-	if pending && (in.Stage == "" || !in.ConfirmReset) {
+	if (pending || in.Reinitialize) && (in.Stage == "" || !in.ConfirmReset) {
 		badRequest(w, "请确认历史起点及清除旧流程记录")
 		return
 	}
-	if pending && in.Version != p.Version {
+	if (pending || in.Reinitialize) && in.Version != p.Version {
 		conflict(w, "项目已修改，请刷新后重新确认初始化")
 		return
 	}
@@ -197,7 +285,24 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 		badRequest(w, "请填写已确认的历史结果")
 		return
 	}
-	if pending {
+	now := nowPlan()
+	auditAction := "initialize_standard"
+	if in.Reinitialize {
+		auditAction = "reinitialize_standard"
+		if err = restoreInitializationDates(tx, p, u.ID, now); err != nil {
+			internal(w, err)
+			return
+		}
+		if err = deletePlanPreservingActivity(tx, p.ID); err != nil {
+			internal(w, err)
+			return
+		}
+		p, err = projectByID(tx, p.ID)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+	} else if pending {
 		// User explicitly requested removal of previous workflow and business records.
 		for _, q := range []string{
 			`DELETE FROM progress_links WHERE record_id IN (SELECT id FROM project_progress_records WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?)) OR issue_id IN (SELECT id FROM project_issues WHERE project_id=(SELECT project_id FROM projects WHERE project_name=?))`,
@@ -215,7 +320,7 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 			}
 		}
 	}
-	now := nowPlan()
+	in.Version = p.Version // Record the exact version used for the date synchronization audit.
 	specs, status, appResult, choice, completedCode := definition.specs, definition.status, definition.appResult, definition.choice, definition.completedCode
 	res, err := tx.Exec(`INSERT INTO project_plans(project_id,template_name,created_by,created_at,updated_by,updated_at) VALUES(?,'标准项目流程',?,?,?,?)`, p.ID, u.ID, now, u.ID, now)
 	if err != nil {
@@ -247,6 +352,12 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 		if in.ActualDate != "" {
 			old := PlanNode{StandardCode: completedCode}
 			next := PlanNode{Status: "已完成", ActualEndDate: in.ActualDate, ApplicationResult: appResult}
+			switch completedCode {
+			case "midterm":
+				next.PlannedEndDate = p.PlannedMidtermDate
+			case "closing":
+				next.PlannedEndDate = p.PlannedEndDate
+			}
 			if err = syncStandardNodeDates(tx, p.ID, old, next, u.ID, now); err != nil {
 				internal(w, err)
 				return
@@ -268,7 +379,7 @@ func (s *Server) initializeWorkflowFromStage(w http.ResponseWriter, r *http.Requ
 		internal(w, err)
 		return
 	}
-	if err = insertAudit(tx, p.ProjectName, "project_plan", p.ID, "initialize_standard", u.ID, nil, in); err != nil {
+	if err = insertAudit(tx, p.ProjectName, "project_plan", p.ID, auditAction, u.ID, nil, in); err != nil {
 		internal(w, err)
 		return
 	}

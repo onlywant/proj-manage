@@ -11,7 +11,7 @@ function applyFilters() { appliedFilters = { ...filters }; load(true) }
 function clearFilters() { Object.assign(filters, { objectType: '', action: '', operator: '', from: '', to: '' }); applyFilters() }
 const visibleEntries = computed(() => props.datesOnly ? entries.value.map(entry => ({ ...entry, changes: entry.changes.filter(change => /日期|时间|周期/.test(change.field)) })).filter(entry => entry.changes.length) : entries.value)
 const objects: Record<string, string> = { project: '项目信息', topic: '课题', funding: '资金', outcome: '成果', progress: '进展', issue: '问题', tags: '项目标签', plan_node: '流程节点', plan_action: '节点计划', project_plan: '项目流程', workflow_followup: '周期跟进', workflow_status: '流程状态' }
-const actions: Record<string, string> = { create: '新增', update: '修改', save: '保存', delete: '删除', import: '导入', insert_event: '新增事件', cancel: '取消', configure_followups: '调整跟进安排', initialize_standard: '初始化流程', auto_initialize_accepted: '自动初始化验收流程', confirm: '确认状态', stop: '终止流程', sync_standard_node: '同步项目日期与状态', sync_plan_date: '同步节点日期' }
+const actions: Record<string, string> = { create: '新增', update: '修改', save: '保存', delete: '删除', import: '导入', insert_event: '新增事件', cancel: '取消', configure_followups: '调整跟进安排', initialize_standard: '初始化流程', reinitialize_standard: '重新初始化流程', restore_initialization_dates: '恢复初始化前的项目日期', auto_initialize_accepted: '自动初始化验收流程', confirm: '确认状态', stop: '终止流程', sync_standard_node: '同步项目日期与状态', sync_plan_date: '同步节点日期' }
 let requestVersion = 0
 async function load(reset = false) {
   const version = ++requestVersion

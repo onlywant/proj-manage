@@ -7,7 +7,7 @@ import { orderTimelineNodes, timelineConnectionStates } from './timeline'
 import { approvalPlatforms, type ApprovalFields, type ApprovalRecord } from './types'
 import type { PlanAction, PlanNode, PlanNodeStatus, ProjectActivity, ProjectDetail, ProjectPlan, WorkflowStartStage } from './types'
 
-const props = defineProps<{ detail: ProjectDetail; today: string; initialNodeId?: number | null }>()
+const props = defineProps<{ detail: ProjectDetail; today: string; isAdmin: boolean; initialNodeId?: number | null }>()
 const emit = defineEmits<{ changed: []; dirty: [value: boolean]; busy: [value: boolean] }>()
 const activity = ref<ProjectActivity>({ records: [], issues: [] })
 const selectedId = ref<number | null>(props.initialNodeId || null)
@@ -45,7 +45,10 @@ onBeforeUnmount(() => observer?.disconnect())
 const plan = ref<ProjectPlan>({ id: 0, projectId: props.detail.project.id || '', nodes: [] })
 const busy = ref(false), error = ref(''), notice = ref('')
 const initializationEditor = ref(false)
-const initialization = reactive({ stage: '' as WorkflowStartStage | '', executionChoice: '待确认', lastCompletedCode: '', evaluationCompleted: false, applicationFailed: false, terminated: false, actualDate: '', result: '', evidence: '', confirmReset: true })
+const reinitializationVersion = ref<number | null>(null)
+const reinitializing = computed(() => reinitializationVersion.value !== null)
+const initializationDefaults = { stage: '' as WorkflowStartStage | '', executionChoice: '待确认', lastCompletedCode: '', evaluationCompleted: false, applicationFailed: false, terminated: false, actualDate: '', result: '', evidence: '', confirmReset: true }
+const initialization = reactive({ ...initializationDefaults })
 const applicationHistory = [{ code: 'reporting', name: '申报报备' }, { code: 'duplication_check', name: '查重' }, { code: 'decision', name: '申报决策' }, { code: 'submission', name: '正式提交' }]
 const executionHistory = [{ code: 'confidentiality', name: '签署保密协议书' }, { code: 'establishment', name: '建项' }, { code: 'midterm', name: '中期' }]
 const initializationMilestone = computed(() => {
@@ -87,7 +90,7 @@ watch(() => initialization.stage, () => {
 watch(() => initialization.executionChoice, () => { initialization.lastCompletedCode = '' })
 watch(() => initializationMilestone.value?.code, code => {
   const dates: Record<string, string> = { acceptance: project.value.acceptanceDate || '', closing: project.value.actualEndDate || '', application_result: initialization.applicationFailed ? '' : project.value.successDate || '', reporting: project.value.reportingDate || '', decision: project.value.decisionDate || '', submission: project.value.applicationDate || '', confidentiality: project.value.confidentialityDate || '', establishment: project.value.establishmentDate || '', midterm: project.value.actualMidtermDate || '' }
-  initialization.actualDate = code ? dates[code] || '' : ''
+  initialization.actualDate = code && !reinitializing.value ? dates[code] || '' : ''
   initialization.result = ''; initialization.evidence = ''
 })
 const planEditor = ref(false), nodeEditor = ref<PlanNode | null>(null), actionEditor = ref<PlanNode | null>(null)
@@ -265,14 +268,20 @@ async function completeNode(node: PlanNode) {
   }
   openNode(node); resultDraft.status = '已完成'; resultDraft.actualEndDate = node.actualEndDate || props.today; captureBaseline()
 }
-function openInitialization() { initializationEditor.value = true; error.value = ''; captureBaseline() }
+function openInitialization(reinitialize = false) {
+  reinitializationVersion.value = reinitialize ? project.value.version || 0 : null
+  Object.assign(initialization, initializationDefaults)
+  initializationEditor.value = true; error.value = ''; captureBaseline()
+}
 async function initializePlan() {
   if (!initialization.stage) { error.value = '请选择当前进度'; return }
+  const reset = reinitializing.value
   busy.value = true; error.value = ''
   try {
-    plan.value = await api.initializeProjectWorkflow({ ...initialization, stage: initialization.stage, projectId: project.value.id!, version: project.value.version || 0 })
-    initializationEditor.value = false; selectedId.value = null; activity.value = { records: [], issues: [] }
-    await load(); emit('changed'); flash('项目节点已初始化')
+    plan.value = await api.initializeProjectWorkflow({ ...initialization, stage: initialization.stage, projectId: project.value.id!, version: reinitializationVersion.value ?? project.value.version ?? 0, reinitialize: reset || undefined })
+    initializationEditor.value = false; selectedId.value = null
+    if (!reset) activity.value = { records: [], issues: [] }
+    emit('changed'); flash(reset ? '项目节点已重新初始化' : '项目节点已初始化')
   } catch (e) { error.value = e instanceof ApiError ? e.message : '初始化失败，请重试' } finally { busy.value = false }
 }
 async function followupChanged() { await load(); emit('changed') }
@@ -283,7 +292,13 @@ onMounted(load)
   <section class="overview-panel">
     <div class="overview-heading">
       <div><h2>项目推进</h2></div>
-      <div v-if="plan.id && !plan.workflow && !plan.initializationRequired" class="overview-actions"><button class="primary" @click="openNode()">{{ safeNodes.length ? '新增节点' : '建立推进计划' }}</button></div><div v-else class="overview-actions"><button v-if="plan.initializationRequired || !plan.id" class="primary" :disabled="busy" @click="openInitialization">初始化项目节点</button><button v-else class="secondary" :disabled="busy || workflowEnded || !eventIntervals.length" @click="openNode()">插入事件节点</button><button v-if="!plan.initializationRequired && plan.workflow?.executionChoice === '需要执行'" class="secondary" :disabled="busy || followupBusy || workflowEnded || !!plan.workflow.followupStop || ['已结题，待验收', '已验收，待评价'].includes(plan.workflow.status)" @click="followupPanel?.openSettings()">修改跟进周期</button></div>
+      <div v-if="plan.id && !plan.workflow && !plan.initializationRequired" class="overview-actions"><button class="primary" @click="openNode()">{{ safeNodes.length ? '新增节点' : '建立推进计划' }}</button></div>
+      <div v-else class="overview-actions">
+        <button v-if="plan.initializationRequired || !plan.id" class="primary" :disabled="busy" @click="openInitialization()">初始化项目节点</button>
+        <button v-else class="secondary" :disabled="busy || workflowEnded || !eventIntervals.length" @click="openNode()">插入事件节点</button>
+        <button v-if="!plan.initializationRequired && plan.workflow?.executionChoice === '需要执行'" class="secondary" :disabled="busy || followupBusy || workflowEnded || !!plan.workflow.followupStop || ['已结题，待验收', '已验收，待评价'].includes(plan.workflow.status)" @click="followupPanel?.openSettings()">修改跟进周期</button>
+        <button v-if="props.isAdmin && plan.workflow && !plan.initializationRequired" class="secondary" :disabled="busy || followupBusy || followupDirty" @click="openInitialization(true)">重新初始化节点</button>
+      </div>
     </div>
     <p v-if="error" class="overview-error" role="alert">{{ error }}</p><p v-if="notice" class="overview-notice" role="status">{{ notice }}</p>
     <div v-if="!safeNodes.length" class="empty-plan"><div class="empty-mark">01</div><div><strong>尚未建立推进流程</strong><p>请确认项目当前进度，系统从对应起点生成节点及标准计划。</p></div></div>
@@ -335,9 +350,10 @@ onMounted(load)
   </section>
   <div v-if="initializationEditor" class="overview-modal" @mousedown.self="closeManagement('initialization')">
     <form class="overview-dialog" role="dialog" aria-modal="true" aria-labelledby="initialization-title" @submit.prevent="initializePlan">
-      <header><h3 id="initialization-title">初始化项目节点</h3><button type="button" class="icon-close" :disabled="busy" aria-label="关闭初始化" @click="closeManagement('initialization')">×</button></header>
+      <header><h3 id="initialization-title">{{ reinitializing ? '重新初始化节点' : '初始化项目节点' }}</h3><button type="button" class="icon-close" :disabled="busy" aria-label="关闭初始化" @click="closeManagement('initialization')">×</button></header>
       <div class="dialog-body">
-        <p class="section-hint">请确认最近一个已完成节点及剩余工作。已有日期仅供核对，是否执行由你确认。</p>
+        <p v-if="reinitializing" class="section-hint">确认后将按所选阶段替换现有节点、节点计划和周期跟进。请按实际情况填写日期。</p>
+        <p v-else class="section-hint">请确认最近一个已完成节点及剩余工作。已有日期仅供核对，是否执行由你确认。</p>
         <p v-if="error" class="overview-error" role="alert">{{ error }}</p>
         <label>项目当前进度<select v-model="initialization.stage" required :disabled="busy"><option value="" disabled>请选择当前进度</option><option value="accepted">已完成验收，从验收开始</option><option value="closed">已完成结题，从结题开始</option><option value="application_success">申报成功，从申报成功开始，确认是否执行</option><option value="application">申报中，从申报报备开始</option></select></label>
         <label v-if="initialization.stage" class="reset-confirmation"><input v-model="initialization.terminated" type="checkbox" :disabled="busy" /><span>项目已终止，仅记录终止结果</span></label>
@@ -358,7 +374,7 @@ onMounted(load)
         </template>
         <div v-if="initializationNodes.length" class="initialization-preview"><strong>将生成的节点</strong><p>{{ initializationNodes.join(' → ') }}</p><small>保留最近一个已完成节点和后续待推进节点。验收通过后再生成评价。</small></div>
       </div>
-      <footer><button type="button" class="secondary" :disabled="busy" @click="closeManagement('initialization')">暂不初始化</button><button class="primary" :disabled="busy || !initialization.stage">{{ busy ? '初始化中…' : '确认并生成节点' }}</button></footer>
+      <footer><button type="button" class="secondary" :disabled="busy" @click="closeManagement('initialization')">{{ reinitializing ? '取消' : '暂不初始化' }}</button><button class="primary" :disabled="busy || !initialization.stage">{{ busy ? '初始化中…' : reinitializing ? '确认并重新生成' : '确认并生成节点' }}</button></footer>
     </form>
   </div>
   <div v-if="planEditor" class="overview-modal" @mousedown.self="closeManagement('node')"><form class="overview-dialog" role="dialog" aria-modal="true" @submit.prevent="saveNode"><header><h3>{{ nodeEditor ? '维护项目节点' : plan.workflow ? '插入事件节点' : '新增项目节点' }}</h3><button type="button" class="icon-close" @click="closeManagement('node')">×</button></header><div class="dialog-body"><p v-if="error" class="overview-error" role="alert">{{ error }}</p>
@@ -368,7 +384,7 @@ onMounted(load)
     <p v-if="nodeEditor?.status === '未开始' && !canStartEditingNode" class="section-hint">请先完成或跳过前序节点，再开始此节点。</p>
     <template v-if="nodeEditor?.standardCode === 'application_result' && resultDraft.status === '已完成'"><label>申报结果<select aria-label="申报结果" v-model="resultDraft.applicationResult" :disabled="nodeEditor.status === '已完成'" required><option value="" disabled>请选择实际申报结果</option><option value="成功">申报成功</option><option value="失败">申报失败，终止流程</option></select></label><label v-if="resultDraft.applicationResult === '成功'">是否需要后续执行<select aria-label="是否需要后续执行" v-model="resultDraft.executionChoice" :disabled="nodeEditor.status === '已完成' && nodeEditor.executionChoice !== '待确认'"><option value="待确认">暂不确定，稍后判断</option><option value="需要执行">需要执行，生成执行节点</option><option value="无需执行">无需执行，直接完成项目</option></select></label><p class="section-hint">是否执行由你根据实际情况判断。无需执行的项目直接完成，不需要评价。</p></template>
     <p v-if="nodeEditor?.standardCode === 'acceptance' && resultDraft.status === '已完成'" class="section-hint">仅在验收通过后完成此节点，系统随后生成评价。未通过时保留进行中或阻塞，补充整改计划。</p>
-    <label v-if="nodeEditor && resultDraft.status === '已完成'">实际完成日期<input v-model="resultDraft.actualEndDate" type="date" :readonly="nodeEditor?.status === '已完成'" :max="today" :required="nodeEditor.status !== '已完成'" /></label><label v-if="nodeEditor && resultDraft.status === '已完成'">{{ resultDraft.applicationResult === '失败' ? '失败原因及结果' : '完成结果' }}<textarea v-model="resultDraft.completionResult" required rows="3" /></label><label v-if="nodeEditor && resultDraft.status === '已完成'">完成依据<textarea v-model="resultDraft.completionEvidence" rows="2" /></label><label v-if="nodeEditor && resultDraft.status === '已阻塞'">阻塞原因<textarea v-model="resultDraft.blockedReason" required rows="3" /></label><label v-if="nodeEditor && ['已取消','已跳过'].includes(resultDraft.status)">{{ resultDraft.status === '已跳过' ? '跳过原因' : '取消原因' }}<textarea v-model="resultDraft.cancelledReason" required rows="3" /></label>
+    <label v-if="nodeEditor && resultDraft.status === '已完成'">实际完成日期<input v-model="resultDraft.actualEndDate" type="date" :min="nodeEditor.actualStartDate || undefined" :max="today" :required="nodeEditor.status !== '已完成' || !!nodeEditor.actualEndDate" /></label><label v-if="nodeEditor && resultDraft.status === '已完成'">{{ resultDraft.applicationResult === '失败' ? '失败原因及结果' : '完成结果' }}<textarea v-model="resultDraft.completionResult" required rows="3" /></label><label v-if="nodeEditor && resultDraft.status === '已完成'">完成依据<textarea v-model="resultDraft.completionEvidence" rows="2" /></label><label v-if="nodeEditor && resultDraft.status === '已阻塞'">阻塞原因<textarea v-model="resultDraft.blockedReason" required rows="3" /></label><label v-if="nodeEditor && ['已取消','已跳过'].includes(resultDraft.status)">{{ resultDraft.status === '已跳过' ? '跳过原因' : '取消原因' }}<textarea v-model="resultDraft.cancelledReason" required rows="3" /></label>
     <p v-if="nodeEditor && plan.workflow" class="section-hint">完成前须将本节点的计划逐项完成或明确跳过。周期跟进不阻塞主流程。</p>
   </div><footer><button type="button" class="secondary" @click="closeManagement('node')">取消</button><button class="primary" :disabled="busy">{{ busy ? '保存中…' : '保存节点' }}</button></footer></form></div>
   <div v-if="actionEditor" class="overview-modal" @mousedown.self="closeManagement('action')"><form class="overview-dialog" role="dialog" aria-modal="true" @submit.prevent="saveAction"><header><div><h3>{{ editingAction ? '更新计划动作' : '新增计划动作' }}</h3><p class="dialog-context">{{ actionEditor.name }}</p></div><button type="button" class="icon-close" @click="closeManagement('action')">×</button></header><div class="dialog-body"><p v-if="error" class="overview-error" role="alert">{{ error }}</p><label>动作名称<input v-model="actionDraft.name" :readonly="!!editingAction?.standard" required placeholder="例如：跟踪审查结果" /></label><label>计划完成日期<input v-model="actionDraft.plannedEndDate" type="date" :required="!editingAction?.standard" /></label><label>实际完成日期<input v-model="actionDraft.actualEndDate" type="date" /></label><label>计划状态<select aria-label="计划状态" v-model="actionDraft.status"><option>未完成</option><option>进行中</option><option>已完成</option><option v-if="plan.workflow">已跳过</option><option v-else>已取消</option></select></label><label>{{ actionDraft.status === '已跳过' ? '跳过原因' : '计划结果' }}<textarea v-model="actionDraft.result" :required="actionDraft.status === '已跳过'" rows="3" placeholder="记录动作带来的结果" /></label><label>下一步计划<textarea v-model="actionDraft.nextPlan" rows="2" /></label><label>依据或引用<input v-model="actionDraft.reference" placeholder="通知、编号或文件名称" /></label></div><footer><button type="button" class="secondary" @click="closeManagement('action')">取消</button><button class="primary" :disabled="busy">保存计划动作</button></footer></form></div>

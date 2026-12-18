@@ -165,6 +165,28 @@ func TestStandardWorkflowUserChoosesExecution(t *testing.T) {
 	}
 }
 
+func TestCorrectCompletedWorkflowNodeDate(t *testing.T) {
+	s, token, p, plan := standardFixture(t)
+	plan = standardAtResult(t, s, token, p, plan)
+	plan = standardResult(t, s, token, plan, "成功", "需要执行")
+	n := plan.Nodes[4]
+	n.ActualEndDate = time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	corrected := standardUpdate(t, s, token, n)
+	if corrected.Nodes[4].ActualEndDate != n.ActualEndDate || corrected.Nodes[4].Status != "已完成" ||
+		len(corrected.Nodes) != len(plan.Nodes) || corrected.Workflow.Status != plan.Workflow.Status {
+		t.Fatalf("date correction changed the workflow: %+v", corrected)
+	}
+	stored, err := projectByID(s.db, p.ID)
+	if err != nil || stored.SuccessDate != n.ActualEndDate {
+		t.Fatalf("corrected success date was not synchronized: %q, %v", stored.SuccessDate, err)
+	}
+	n = corrected.Nodes[4]
+	n.ActualEndDate = ""
+	if w := call(t, s, "PUT", fmt.Sprintf("/api/project/plan/nodes/%d", n.ID), token, n); w.Code != 400 {
+		t.Fatalf("clearing a recorded completion date returned %d", w.Code)
+	}
+}
+
 func TestStandardWorkflowEventInsertionAndAtomicBranches(t *testing.T) {
 	s, token, p, plan := standardFixture(t)
 	input := appendPlanNodeInput{ProjectID: p.ID, Name: "申报方案调整", AfterNodeID: plan.Nodes[0].ID, BeforeNodeID: plan.Nodes[1].ID, EventReason: "主管部门要求变更", Version: plan.Workflow.Version}

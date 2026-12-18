@@ -60,12 +60,7 @@ func autoInitializeAcceptedProject(tx *sql.Tx, p Project, operator, now string) 
 		_, err = tx.Exec(`UPDATE project_workflow_initializations SET initialized=1 WHERE project_id=?`, p.ID)
 		return err
 	}
-	// Deleting obsolete nodes unlinks progress via ON DELETE SET NULL;
-	// project progress, issues, and their history remain available.
-	if _, err = tx.Exec(`UPDATE project_issues SET payload=json_set(payload,'$.nodeId',NULL) WHERE project_id=? AND json_extract(payload,'$.nodeId') IN (SELECT n.id FROM plan_nodes n JOIN project_plans p ON p.id=n.plan_id WHERE p.project_id=?)`, p.ID, p.ID); err != nil {
-		return err
-	}
-	if _, err = tx.Exec("DELETE FROM project_plans WHERE project_id=?", p.ID); err != nil {
+	if err = deletePlanPreservingActivity(tx, p.ID); err != nil {
 		return err
 	}
 	p.UpdatedBy, p.UpdatedAt = operator, now

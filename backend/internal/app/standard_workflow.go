@@ -306,10 +306,6 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 			return
 		}
 	}
-	if endedNode(old.Status) && in.ActualEndDate != old.ActualEndDate {
-		badRequest(w, "已结束节点的实际日期不能通过普通编辑改写")
-		return
-	}
 	if in.Status == "已阻塞" && strings.TrimSpace(in.BlockedReason) == "" {
 		badRequest(w, "请填写阻塞原因")
 		return
@@ -326,7 +322,7 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 		badRequest(w, "跳过节点不填写实际完成日期")
 		return
 	}
-	if in.Status == "已完成" && (strings.TrimSpace(in.CompletionResult) == "" || (old.Status != "已完成" && in.ActualEndDate == "")) {
+	if in.Status == "已完成" && (strings.TrimSpace(in.CompletionResult) == "" || ((old.Status != "已完成" || old.ActualEndDate != "") && in.ActualEndDate == "")) {
 		badRequest(w, "请填写实际完成日期和完成结果")
 		return
 	}
@@ -345,6 +341,7 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 	}
 	originalChoice := choice
 	newlyEnded := endedNode(in.Status) && !endedNode(old.Status)
+	completionDateChanged := in.Status == "已完成" && (newlyEnded || in.ActualEndDate != old.ActualEndDate)
 	if newlyEnded {
 		var pending int
 		if err = tx.QueryRow("SELECT COUNT(*) FROM plan_actions WHERE node_id=? AND status NOT IN ('已完成','已跳过','已取消')", id).Scan(&pending); err != nil {
@@ -429,7 +426,7 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 		}
 		appResult, choice = in.ApplicationResult, in.ExecutionChoice
 	}
-	if newlyEnded && old.StandardCode == "acceptance" {
+	if completionDateChanged && old.StandardCode == "acceptance" {
 		var late int
 		if err = tx.QueryRow("SELECT COUNT(*) FROM workflow_followups WHERE plan_id=? AND actual_date>?", old.PlanID, in.ActualEndDate).Scan(&late); err != nil {
 			internal(w, err)
@@ -439,6 +436,8 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 			badRequest(w, "已有实际跟进日期晚于验收日期，请先核对")
 			return
 		}
+	}
+	if newlyEnded && old.StandardCode == "acceptance" {
 		var order int
 		if err = tx.QueryRow("SELECT COALESCE(MAX(sort_order),0)+1 FROM plan_nodes WHERE plan_id=? AND standard_code NOT LIKE 'followup_%'", old.PlanID).Scan(&order); err == nil {
 			err = insertStandardNodes(tx, old.PlanID, []standardNodeSpec{evaluationNode}, order, u.ID, now)
@@ -474,16 +473,33 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 	}
 	// Completing a node does not start the next node. The next node remains
 	// 未开始 until a user explicitly begins it.
-	if newlyEnded && old.StandardCode == "establishment" && in.Status == "已完成" {
-		if _, err = tx.Exec("UPDATE standard_workflows SET followup_start=CASE WHEN followup_start='' THEN ? ELSE followup_start END WHERE plan_id=?", in.ActualEndDate, old.PlanID); err != nil {
-			internal(w, err)
+	if completionDateChanged && old.StandardCode == "establishment" {
+		start := old.ActualEndDate
+		if newlyEnded {
+			start = ""
+		}
+		updated, e := tx.Exec("UPDATE standard_workflows SET followup_start=? WHERE plan_id=? AND followup_start=? AND followup_start<>?", in.ActualEndDate, old.PlanID, start, in.ActualEndDate)
+		if e != nil {
+			internal(w, e)
 			return
 		}
+		if !newlyEnded && changed(updated) && (wfStatus == "执行中" || wfStatus == "已结题，待验收") {
+			if err = deleteWorkflowFollowups(tx, old.PlanID, "status='未完成'"); err != nil {
+				internal(w, err)
+				return
+			}
+		}
 	}
-	if newlyEnded && old.StandardCode == "acceptance" {
+	if completionDateChanged && old.StandardCode == "acceptance" && wfStatus != "已终止" {
 		if _, err = tx.Exec("UPDATE standard_workflows SET followup_stop=? WHERE plan_id=?", in.ActualEndDate, old.PlanID); err != nil {
 			internal(w, err)
 			return
+		}
+		if !newlyEnded {
+			if _, err = tx.Exec("UPDATE workflow_followups SET status='未完成',result='',updated_by=?,updated_at=?,version=version+1 WHERE plan_id=? AND planned_date<=? AND status='已取消' AND result='验收通过，停止后续跟进'", u.ID, now, old.PlanID, in.ActualEndDate); err != nil {
+				internal(w, err)
+				return
+			}
 		}
 		if _, err = tx.Exec("UPDATE workflow_followups SET status='已取消',result='验收通过，停止后续跟进',updated_by=?,updated_at=?,version=version+1 WHERE plan_id=? AND planned_date>? AND status='未完成'", u.ID, now, old.PlanID, in.ActualEndDate); err != nil {
 			internal(w, err)
@@ -1032,7 +1048,7 @@ func syncStandardNodeDates(tx *sql.Tx, projectID string, old, in PlanNode, accou
 		return err
 	}
 	next := p
-	if in.Status == "已完成" && old.Status != "已完成" {
+	if in.Status == "已完成" && (old.Status != "已完成" || in.ActualEndDate != old.ActualEndDate) {
 		switch old.StandardCode {
 		case "reporting":
 			next.ReportingDate = in.ActualEndDate

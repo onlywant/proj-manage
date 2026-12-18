@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"net/http"
 	"testing"
 )
 
@@ -16,6 +17,52 @@ func importedWorkflowFixture(t *testing.T) (*Server, string, Project) {
 		t.Fatal(err)
 	}
 	return s, token, p
+}
+
+func TestAdminReinitializesWorkflowAndRestoresDates(t *testing.T) {
+	s, admin, p := importedWorkflowFixture(t)
+	ordinary := loginToken(t, s, "tianyu", "tianyu")
+	const endpoint = "/api/project/plan"
+	var old ProjectPlan
+	envelope(t, call(t, s, "POST", endpoint, admin, workflowInitializationInput{
+		ProjectID: p.ID, Stage: "accepted", Result: "选错的验收节点", ActualDate: "2026-01-02", Version: p.Version, ConfirmReset: true,
+	}), &old)
+	readProject := func() Project {
+		t.Helper()
+		current, err := projectByID(s.db, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	wrong := readProject()
+	reset := workflowInitializationInput{ProjectID: p.ID, Stage: "application", Version: wrong.Version, Reinitialize: true, ConfirmReset: true}
+	if w := call(t, s, "POST", endpoint, ordinary, reset); w.Code != http.StatusForbidden {
+		t.Fatalf("ordinary user reset: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := s.db.Exec(`CREATE TRIGGER reject_reset_reporting BEFORE INSERT ON plan_nodes WHEN NEW.standard_code='reporting' BEGIN SELECT RAISE(ABORT,'test failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if w := call(t, s, "POST", endpoint, admin, reset); w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected reset failure: %d %s", w.Code, w.Body.String())
+	}
+	if current := readProject(); current.AcceptanceDate != "2026-01-02" || current.Version != wrong.Version || standardRead(t, s, admin, p.ID).ID != old.ID {
+		t.Fatalf("failed reset changed the project: %+v", current)
+	}
+	if _, err := s.db.Exec("DROP TRIGGER reject_reset_reporting"); err != nil {
+		t.Fatal(err)
+	}
+	var rebuilt ProjectPlan
+	envelope(t, call(t, s, "POST", endpoint, admin, reset), &rebuilt)
+	if rebuilt.ID == old.ID || rebuilt.InitializationRequired || len(rebuilt.Nodes) != len(applicationNodes) || rebuilt.Nodes[0].StandardCode != "reporting" {
+		t.Fatalf("incorrect rebuilt workflow: %+v", rebuilt)
+	}
+	if current := readProject(); current.AcceptanceDate != "" || current.ProjectStatus != "申报中" {
+		t.Fatalf("incorrect corrected project: %+v", current)
+	}
+	if w := call(t, s, "POST", endpoint, admin, reset); w.Code != http.StatusConflict {
+		t.Fatalf("replayed reset: %d %s", w.Code, w.Body.String())
+	}
 }
 
 func TestImportedWorkflowStartsFromConfirmedStage(t *testing.T) {
