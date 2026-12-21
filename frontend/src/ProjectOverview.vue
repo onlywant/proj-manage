@@ -95,7 +95,9 @@ watch(() => initializationMilestone.value?.code, code => {
 })
 const planEditor = ref(false), nodeEditor = ref<PlanNode | null>(null), actionEditor = ref<PlanNode | null>(null)
 const draft = reactive({ phase: '', name: '', plannedEndDate: '', description: '', afterNodeId: 0, eventReason: '' })
-const resultDraft = reactive({ status: '已完成' as PlanNodeStatus, actualEndDate: '', completionResult: '', completionEvidence: '', blockedReason: '', cancelledReason: '', applicationResult: '', executionChoice: '待确认' })
+const resultDraft = reactive({ status: '已完成' as PlanNodeStatus, actualStartDate: '', actualEndDate: '', completionResult: '', completionEvidence: '', blockedReason: '', cancelledReason: '', applicationResult: '', executionChoice: '待确认' })
+const showActualStartDate = computed(() => !!nodeEditor.value && ['进行中', '已阻塞', '已完成'].includes(resultDraft.status))
+const requireActualStartDate = computed(() => nodeEditor.value?.status === '未开始' && resultDraft.status === '进行中')
 const actionDraft = reactive({ name: '', plannedEndDate: '', actualEndDate: '', status: '未完成', result: '', nextPlan: '', reference: '' })
 const editingAction = ref<PlanAction | null>(null)
 const approvals = ref<ApprovalRecord[]>([])
@@ -223,7 +225,24 @@ async function load() {
   } catch (e) { error.value = e instanceof ApiError ? e.message : '推进计划加载失败' }
 }
 function flash(message: string) { notice.value = message; window.setTimeout(() => { if (notice.value === message) notice.value = '' }, 2600) }
-function openNode(node?: PlanNode) { nodeEditor.value = node || null; Object.assign(draft, node ? { phase: node.phase, name: node.name, plannedEndDate: node.plannedEndDate, description: '', eventReason: node.eventReason || '', afterNodeId: 0 } : { phase: '', name: '', plannedEndDate: '', description: '', eventReason: '', afterNodeId: eventIntervals.value[0]?.after.id || 0 }); resultDraft.status = node?.status || '未开始'; resultDraft.actualEndDate = node?.actualEndDate || ''; resultDraft.completionResult = node?.completionResult || ''; resultDraft.completionEvidence = node?.completionEvidence || ''; resultDraft.blockedReason = node?.blockedReason || ''; resultDraft.cancelledReason = node?.cancelledReason || ''; resultDraft.applicationResult = node?.applicationResult || ''; resultDraft.executionChoice = node?.executionChoice || '待确认'; planEditor.value = true; error.value = ''; captureBaseline() }
+function openNode(node?: PlanNode) {
+  nodeEditor.value = node || null
+  Object.assign(draft, node ? { phase: node.phase, name: node.name, plannedEndDate: node.plannedEndDate, description: '', eventReason: node.eventReason || '', afterNodeId: 0 } : { phase: '', name: '', plannedEndDate: '', description: '', eventReason: '', afterNodeId: eventIntervals.value[0]?.after.id || 0 })
+  Object.assign(resultDraft, {
+    status: node?.status || '未开始',
+    actualStartDate: node?.actualStartDate || '',
+    actualEndDate: node?.actualEndDate || '',
+    completionResult: node?.completionResult || '',
+    completionEvidence: node?.completionEvidence || '',
+    blockedReason: node?.blockedReason || '',
+    cancelledReason: node?.cancelledReason || '',
+    applicationResult: node?.applicationResult || '',
+    executionChoice: node?.executionChoice || '待确认',
+  })
+  planEditor.value = true
+  error.value = ''
+  captureBaseline()
+}
 function openAction(node: PlanNode, action?: PlanAction) { actionEditor.value = node; editingAction.value = action || null; Object.assign(actionDraft, action || { name: '', plannedEndDate: '', actualEndDate: '', status: '未完成', result: '', nextPlan: '', reference: '' }); error.value = ''; captureBaseline() }
 async function saveNode() {
   if (!draft.name.trim()) { error.value = '请填写节点名称'; return }
@@ -232,7 +251,15 @@ async function saveNode() {
     if (!plan.value.id) {
       throw new Error('请先确认项目流程起点')
     } else if (nodeEditor.value) {
-      await api.updatePlanNode(nodeEditor.value.id, { ...nodeEditor.value, phase: draft.phase, name: draft.name, plannedEndDate: draft.plannedEndDate, ...resultDraft, actualEndDate: resultDraft.status === '已完成' ? resultDraft.actualEndDate : '' })
+      await api.updatePlanNode(nodeEditor.value.id, {
+        ...nodeEditor.value,
+        phase: draft.phase,
+        name: draft.name,
+        plannedEndDate: draft.plannedEndDate,
+        ...resultDraft,
+        actualStartDate: showActualStartDate.value ? resultDraft.actualStartDate : nodeEditor.value.actualStartDate,
+        actualEndDate: resultDraft.status === '已完成' ? resultDraft.actualEndDate : '',
+      })
     } else {
       if (plan.value.workflow && !selectedInterval.value) { error.value = '请选择事件发生的相邻节点区间'; return }
       await api.appendPlanNode({ projectId: project.value.id!, phase: draft.phase.trim(), name: draft.name.trim(), plannedEndDate: draft.plannedEndDate, afterNodeId: selectedInterval.value?.after.id, beforeNodeId: selectedInterval.value?.before.id, eventReason: draft.eventReason, version: plan.value.workflow?.version })
@@ -382,9 +409,10 @@ onMounted(load)
     <label v-if="nodeEditor">所属阶段<input v-model="draft.phase" :readonly="!!nodeEditor.standardCode" /></label><label>节点名称<input v-model="draft.name" :readonly="!!nodeEditor?.standardCode" required placeholder="填写独立事件的名称" /></label><label>计划完成日期<input v-model="draft.plannedEndDate" type="date" /></label>
     <label v-if="nodeEditor">节点状态<select aria-label="节点状态" v-model="resultDraft.status"><template v-if="canStartEditingNode || nodeEditor.status === '进行中' || nodeEditor.status === '已阻塞'"><option v-if="nodeEditor.status === '未开始'">未开始</option><option>进行中</option><option>已完成</option><option v-if="nodeEditor.status !== '未开始'">已阻塞</option><option v-if="plan.workflow && !['application_result','acceptance','evaluation'].includes(nodeEditor.standardCode || '')">已跳过</option><option v-if="!plan.workflow">已取消</option></template><option v-else>{{ nodeEditor.status }}</option></select></label>
     <p v-if="nodeEditor?.status === '未开始' && !canStartEditingNode" class="section-hint">请先完成或跳过前序节点，再开始此节点。</p>
+    <label v-if="showActualStartDate">实际开始日期<input v-model="resultDraft.actualStartDate" type="date" :max="today" :required="requireActualStartDate" /></label>
     <template v-if="nodeEditor?.standardCode === 'application_result' && resultDraft.status === '已完成'"><label>申报结果<select aria-label="申报结果" v-model="resultDraft.applicationResult" :disabled="nodeEditor.status === '已完成'" required><option value="" disabled>请选择实际申报结果</option><option value="成功">申报成功</option><option value="失败">申报失败，终止流程</option></select></label><label v-if="resultDraft.applicationResult === '成功'">是否需要后续执行<select aria-label="是否需要后续执行" v-model="resultDraft.executionChoice" :disabled="nodeEditor.status === '已完成' && nodeEditor.executionChoice !== '待确认'"><option value="待确认">暂不确定，稍后判断</option><option value="需要执行">需要执行，生成执行节点</option><option value="无需执行">无需执行，直接完成项目</option></select></label><p class="section-hint">是否执行由你根据实际情况判断。无需执行的项目直接完成，不需要评价。</p></template>
     <p v-if="nodeEditor?.standardCode === 'acceptance' && resultDraft.status === '已完成'" class="section-hint">仅在验收通过后完成此节点，系统随后生成评价。未通过时保留进行中或阻塞，补充整改计划。</p>
-    <label v-if="nodeEditor && resultDraft.status === '已完成'">实际完成日期<input v-model="resultDraft.actualEndDate" type="date" :min="nodeEditor.actualStartDate || undefined" :max="today" :required="nodeEditor.status !== '已完成' || !!nodeEditor.actualEndDate" /></label><label v-if="nodeEditor && resultDraft.status === '已完成'">{{ resultDraft.applicationResult === '失败' ? '失败原因及结果' : '完成结果' }}<textarea v-model="resultDraft.completionResult" required rows="3" /></label><label v-if="nodeEditor && resultDraft.status === '已完成'">完成依据<textarea v-model="resultDraft.completionEvidence" rows="2" /></label><label v-if="nodeEditor && resultDraft.status === '已阻塞'">阻塞原因<textarea v-model="resultDraft.blockedReason" required rows="3" /></label><label v-if="nodeEditor && ['已取消','已跳过'].includes(resultDraft.status)">{{ resultDraft.status === '已跳过' ? '跳过原因' : '取消原因' }}<textarea v-model="resultDraft.cancelledReason" required rows="3" /></label>
+    <label v-if="nodeEditor && resultDraft.status === '已完成'">实际完成日期<input v-model="resultDraft.actualEndDate" type="date" :min="resultDraft.actualStartDate || undefined" :max="today" :required="nodeEditor.status !== '已完成' || !!nodeEditor.actualEndDate" /></label><label v-if="nodeEditor && resultDraft.status === '已完成'">{{ resultDraft.applicationResult === '失败' ? '失败原因及结果' : '完成结果' }}<textarea v-model="resultDraft.completionResult" required rows="3" /></label><label v-if="nodeEditor && resultDraft.status === '已完成'">完成依据<textarea v-model="resultDraft.completionEvidence" rows="2" /></label><label v-if="nodeEditor && resultDraft.status === '已阻塞'">阻塞原因<textarea v-model="resultDraft.blockedReason" required rows="3" /></label><label v-if="nodeEditor && ['已取消','已跳过'].includes(resultDraft.status)">{{ resultDraft.status === '已跳过' ? '跳过原因' : '取消原因' }}<textarea v-model="resultDraft.cancelledReason" required rows="3" /></label>
     <p v-if="nodeEditor && plan.workflow" class="section-hint">完成前须将本节点的计划逐项完成或明确跳过。周期跟进不阻塞主流程。</p>
   </div><footer><button type="button" class="secondary" @click="closeManagement('node')">取消</button><button class="primary" :disabled="busy">{{ busy ? '保存中…' : '保存节点' }}</button></footer></form></div>
   <div v-if="actionEditor" class="overview-modal" @mousedown.self="closeManagement('action')"><form class="overview-dialog" role="dialog" aria-modal="true" @submit.prevent="saveAction"><header><div><h3>{{ editingAction ? '更新计划动作' : '新增计划动作' }}</h3><p class="dialog-context">{{ actionEditor.name }}</p></div><button type="button" class="icon-close" @click="closeManagement('action')">×</button></header><div class="dialog-body"><p v-if="error" class="overview-error" role="alert">{{ error }}</p><label>动作名称<input v-model="actionDraft.name" :readonly="!!editingAction?.standard" required placeholder="例如：跟踪审查结果" /></label><label>计划完成日期<input v-model="actionDraft.plannedEndDate" type="date" :required="!editingAction?.standard" /></label><label>实际完成日期<input v-model="actionDraft.actualEndDate" type="date" /></label><label>计划状态<select aria-label="计划状态" v-model="actionDraft.status"><option>未完成</option><option>进行中</option><option>已完成</option><option v-if="plan.workflow">已跳过</option><option v-else>已取消</option></select></label><label>{{ actionDraft.status === '已跳过' ? '跳过原因' : '计划结果' }}<textarea v-model="actionDraft.result" :required="actionDraft.status === '已跳过'" rows="3" placeholder="记录动作带来的结果" /></label><label>下一步计划<textarea v-model="actionDraft.nextPlan" rows="2" /></label><label>依据或引用<input v-model="actionDraft.reference" placeholder="通知、编号或文件名称" /></label></div><footer><button type="button" class="secondary" @click="closeManagement('action')">取消</button><button class="primary" :disabled="busy">保存计划动作</button></footer></form></div>

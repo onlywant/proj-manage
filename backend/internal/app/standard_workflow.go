@@ -236,11 +236,15 @@ func endedNode(status string) bool {
 }
 
 func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id int64) {
-	var in PlanNode
-	if decode(r, &in) != nil {
+	var input struct {
+		PlanNode
+		ActualStartDate *string `json:"actualStartDate"`
+	}
+	if decode(r, &input) != nil {
 		badRequest(w, "节点数据无效")
 		return
 	}
+	in := input.PlanNode
 	u, _ := s.auth(r)
 	now := nowPlan()
 	today := time.Now().Format("2006-01-02")
@@ -264,6 +268,9 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 		return
 	}
 	in.ID, in.PlanID, in.StandardCode, in.EventReason, in.ActualStartDate = old.ID, old.PlanID, old.StandardCode, old.EventReason, old.ActualStartDate
+	if input.ActualStartDate != nil {
+		in.ActualStartDate = *input.ActualStartDate
+	}
 	if in.Name == "" {
 		in.Name = old.Name
 	}
@@ -305,6 +312,10 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 			badRequest(w, "未开始节点只能开始、确认完成或明确跳过")
 			return
 		}
+		if in.Status == "进行中" && (input.ActualStartDate == nil || in.ActualStartDate == "") {
+			badRequest(w, "开始节点前请填写实际开始日期")
+			return
+		}
 	}
 	if in.Status == "已阻塞" && strings.TrimSpace(in.BlockedReason) == "" {
 		badRequest(w, "请填写阻塞原因")
@@ -326,7 +337,15 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 		badRequest(w, "请填写实际完成日期和完成结果")
 		return
 	}
-	if !validDate(in.PlannedEndDate, false) || !validDate(in.ActualEndDate, false) || in.ActualEndDate > today || (in.ActualEndDate != "" && old.ActualStartDate != "" && in.ActualEndDate < old.ActualStartDate) {
+	if !validDate(in.ActualStartDate, false) || in.ActualStartDate > today {
+		badRequest(w, "实际开始日期无效或晚于今天")
+		return
+	}
+	if in.Status == "未开始" && in.ActualStartDate != "" {
+		badRequest(w, "未开始节点不能填写实际开始日期")
+		return
+	}
+	if !validDate(in.PlannedEndDate, false) || !validDate(in.ActualEndDate, false) || in.ActualEndDate > today || (in.ActualEndDate != "" && in.ActualStartDate != "" && in.ActualEndDate < in.ActualStartDate) {
 		badRequest(w, "节点日期无效，实际完成日期不能早于开始或晚于今天")
 		return
 	}
@@ -458,7 +477,7 @@ func (s *Server) updateWorkflowNode(w http.ResponseWriter, r *http.Request, id i
 	if dbStatus == "已跳过" {
 		dbStatus = "已取消"
 	}
-	res, err := tx.Exec(`UPDATE plan_nodes SET phase=?,name=?,planned_end_date=?,actual_end_date=?,status=?,completion_result=?,completion_evidence=?,blocked_reason=?,cancelled_reason=?,skipped=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, in.Phase, in.Name, in.PlannedEndDate, in.ActualEndDate, dbStatus, in.CompletionResult, in.CompletionEvidence, in.BlockedReason, in.CancelledReason, in.Status == "已跳过", u.ID, now, id, in.Version)
+	res, err := tx.Exec(`UPDATE plan_nodes SET phase=?,name=?,planned_end_date=?,actual_start_date=?,actual_end_date=?,status=?,completion_result=?,completion_evidence=?,blocked_reason=?,cancelled_reason=?,skipped=?,updated_by=?,updated_at=?,version=version+1 WHERE id=? AND version=?`, in.Phase, in.Name, in.PlannedEndDate, in.ActualStartDate, in.ActualEndDate, dbStatus, in.CompletionResult, in.CompletionEvidence, in.BlockedReason, in.CancelledReason, in.Status == "已跳过", u.ID, now, id, in.Version)
 	if err != nil {
 		internal(w, err)
 		return
